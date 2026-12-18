@@ -1,0 +1,4 @@
+[submodule "engine/third_party/tracktion_engine"]
+	path = engine/third_party/tracktion_engine
+	url = https://github.com/Tracktion/tracktion_engine.git
+	shallow = true

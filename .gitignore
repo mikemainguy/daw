@@ -1,0 +1,13 @@
+# build outputs
+/bin/
+/engine/build/
+/engine/build.log
+/host/server/dist/*
+!/host/server/dist/.keep
+/web/node_modules/
+
+# local state
+/.vrek/
+/.claude/settings.local.json
+.DS_Store
+/web/*.tsbuildinfo

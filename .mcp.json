@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "vrek": {
+      "headers": {
+        "X-Vrek-Actor": "claude",
+        "X-Vrek-Actor-Kind": "agent"
+      },
+      "type": "http",
+      "url": "http://localhost:8000/mcp"
+    }
+  }
+}
