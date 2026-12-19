@@ -78,6 +78,11 @@ func (c *client) receive(s *Session, msg any) {
 func applyPatch(p *project.Project, m *Patch) {
 	if m.Set != nil {
 		p.Name, p.TempoBPM, p.TimeSig, p.Master, p.NextID = m.Set.Name, m.Set.TempoBPM, m.Set.TimeSig, m.Set.Master, m.Set.NextID
+		p.Audio = nil
+		if m.Set.Audio != nil {
+			a := *m.Set.Audio
+			p.Audio = &a
+		}
 	}
 	for _, id := range m.Removed {
 		p.Tracks = slices.DeleteFunc(p.Tracks, func(t project.Track) bool { return t.ID == id })

@@ -30,8 +30,10 @@ import (
 
 	"github.com/coder/websocket"
 
+	"daw/audiodev"
 	"daw/meters"
 	"daw/peaks"
+	"daw/project"
 	"daw/session"
 )
 
@@ -47,8 +49,15 @@ type Transport interface {
 
 // Status is server-level state shown by every client.
 type Status struct {
-	Type   string `json:"type"` // "status"
-	Device string `json:"device"`
+	Type   string          `json:"type"` // "status"
+	Device string          `json:"device"`
+	Audio  *audiodev.State `json:"audio,omitempty"` // device choice; nil until known
+}
+
+// AudioDevices is the device chooser (audiodev.Manager implements it).
+type AudioDevices interface {
+	SetUser(project.Audio) error
+	Rescan() error
 }
 
 // MaxImportBytes bounds an uploaded audio file.
@@ -62,6 +71,7 @@ type Server struct {
 
 	mu      sync.Mutex
 	status  Status
+	audio   AudioDevices
 	clients map[*client]struct{}
 
 	latMu      sync.Mutex
@@ -78,6 +88,26 @@ func New(t Transport, sess *session.Session, p *meters.Poller, pk *peaks.Service
 	s.status.Type = "status"
 	sess.SetListener(s.publish)
 	return s
+}
+
+// SetAudio installs the device chooser for setUserAudio/scanDevices; its
+// listener should call SetAudioState.
+func (s *Server) SetAudio(a AudioDevices) {
+	s.mu.Lock()
+	s.audio = a
+	s.mu.Unlock()
+}
+
+// SetAudioState publishes a new device state to every client.
+func (s *Server) SetAudioState(st audiodev.State) {
+	s.mu.Lock()
+	s.status.Audio = &st
+	s.status.Device = ""
+	if st.Current.Output != "" {
+		s.status.Device = st.Current.Type + ": " + st.Current.Output
+	}
+	s.mu.Unlock()
+	s.publish(s.statusMsg())
 }
 
 func (s *Server) SetDevice(name string) {
@@ -367,6 +397,21 @@ func (s *Server) exec(in inbound) (session.Result, error) {
 		}
 		s.latMu.Unlock()
 		return session.Result{}, nil
+	case "setUserAudio", "scanDevices":
+		s.mu.Lock()
+		a := s.audio
+		s.mu.Unlock()
+		if a == nil {
+			return session.Result{}, errors.New("no audio device control")
+		}
+		if in.Type == "scanDevices" {
+			return session.Result{}, a.Rescan()
+		}
+		var pref project.Audio
+		if in.Audio != nil {
+			pref = *in.Audio
+		}
+		return session.Result{}, a.SetUser(pref)
 	case "gain": // spike UI's master gain
 		if in.DB == nil {
 			return session.Result{}, errors.New("gain: no db")

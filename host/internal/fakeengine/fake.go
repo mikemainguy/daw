@@ -25,9 +25,13 @@ type Engine struct {
 	Calls  []string
 	FailOn string // method name that returns an error
 
-	mu      sync.Mutex // guards everything: the poller reads while edits write
-	Playing bool
-	Pos     float64
+	mu        sync.Mutex // guards everything: the poller reads while edits write
+	available []engine.DeviceType
+	current   engine.DeviceInfo
+	broken    map[string]bool
+	opens     int
+	Playing   bool
+	Pos       float64
 }
 
 // New returns an empty fake engine.
@@ -255,4 +259,83 @@ func (f *Engine) State() (order []int64, playing bool, pos float64) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return slices.Clone(f.Order), f.Playing, f.Pos
+}
+
+// Devices: Available is what Devices returns; OpenDevice fails for outputs in
+// BrokenOutputs, and otherwise makes Current what was asked for (filling in
+// defaults the way the real shim does). Opens counts successful opens.
+func (f *Engine) SetDevices(avail []engine.DeviceType) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.available = avail
+}
+
+func (f *Engine) BreakOutput(name string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.broken == nil {
+		f.broken = map[string]bool{}
+	}
+	f.broken[name] = true
+}
+
+func (f *Engine) Opens() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.opens
+}
+
+func (f *Engine) Devices() ([]engine.DeviceType, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.available), f.call("Devices")
+}
+
+func (f *Engine) CurrentDevice() (engine.DeviceInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.current, nil
+}
+
+func (f *Engine) OpenDevice(d engine.DeviceSetup) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.call("OpenDevice"); err != nil {
+		return err
+	}
+	var t *engine.DeviceType
+	for i := range f.available {
+		if f.available[i].Type == d.Type || (d.Type == "" && (f.current.Type == f.available[i].Type || f.current.Type == "" && i == 0)) {
+			t = &f.available[i]
+		}
+	}
+	if t == nil {
+		return errors.New("no such driver")
+	}
+	in, out := d.Input, d.Output
+	if in == "" {
+		in = t.DefaultInput
+	} else if in == engine.NoInput {
+		in = ""
+	} else if !slices.Contains(t.Inputs, in) {
+		return errors.New("no input " + in)
+	}
+	if out == "" {
+		out = t.DefaultOutput
+	} else if !slices.Contains(t.Outputs, out) {
+		return errors.New("no output " + out)
+	}
+	if f.broken[out] {
+		return errors.New(out + " failed to open")
+	}
+	sr, bs := d.SampleRate, d.BufferSize
+	if sr == 0 {
+		sr = 48000
+	}
+	if bs == 0 {
+		bs = 512
+	}
+	f.current = engine.DeviceInfo{Type: t.Type, Input: in, Output: out, SampleRate: sr, BufferSize: bs, OutputChannels: 2}
+	f.opens++
+	return nil
 }

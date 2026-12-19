@@ -33,6 +33,34 @@ type Project struct {
 	Master        Master  `json:"master"`
 	Tracks        []Track `json:"tracks"` // display order
 	NextID        int64   `json:"nextId"`
+	// Audio overrides the user's default device settings for this project,
+	// field by field; nil (or an empty field) means "use my default".
+	Audio *Audio `json:"audio,omitempty"`
+}
+
+// Audio is a device preference. Every field is optional: an empty one defers to
+// the next level (project → user → system default).
+type Audio struct {
+	Type       string  `json:"type,omitempty"`   // driver, e.g. "CoreAudio"
+	Input      string  `json:"input,omitempty"`  // device name, or "none"
+	Output     string  `json:"output,omitempty"` // device name
+	SampleRate float64 `json:"sampleRate,omitempty"`
+	BufferSize int     `json:"bufferSize,omitempty"`
+}
+
+// IsZero reports whether a has no preference at all.
+func (a Audio) IsZero() bool { return a == Audio{} }
+
+// Validate checks the numeric fields (names are checked against real devices
+// when the preference is applied).
+func (a Audio) Validate() error {
+	if a.SampleRate != 0 && (math.IsNaN(a.SampleRate) || a.SampleRate < 8000 || a.SampleRate > 384000) {
+		return fmt.Errorf("sample rate %v outside 8000..384000", a.SampleRate)
+	}
+	if a.BufferSize != 0 && (a.BufferSize < 16 || a.BufferSize > 8192) {
+		return fmt.Errorf("buffer size %d outside 16..8192", a.BufferSize)
+	}
+	return nil
 }
 
 type TimeSig struct {
@@ -88,6 +116,10 @@ func (p *Project) NewID() int64 {
 // Clone returns a deep copy.
 func (p *Project) Clone() *Project {
 	c := *p
+	if p.Audio != nil {
+		a := *p.Audio
+		c.Audio = &a
+	}
 	c.Tracks = make([]Track, len(p.Tracks))
 	for i, t := range p.Tracks {
 		t.Clips = append([]Clip{}, t.Clips...)
@@ -172,6 +204,11 @@ func (p *Project) Validate() error {
 	case 1, 2, 4, 8, 16, 32:
 	default:
 		bad("time signature denominator %d is not a power of two up to 32", p.TimeSig.Den)
+	}
+	if p.Audio != nil {
+		if err := p.Audio.Validate(); err != nil {
+			bad("audio: %v", err)
+		}
 	}
 	if !inRange(p.Master.GainDB, MinGainDB, MaxTrackGainDB) {
 		bad("master gain %v dB out of range", p.Master.GainDB)

@@ -36,10 +36,11 @@ type Top struct {
 	TimeSig  project.TimeSig `json:"timeSig"`
 	Master   project.Master  `json:"master"`
 	NextID   int64           `json:"nextId"`
+	Audio    *project.Audio  `json:"audio"` // null: no project override
 }
 
 func top(p *project.Project) Top {
-	return Top{p.Name, p.TempoBPM, p.TimeSig, p.Master, p.NextID}
+	return Top{p.Name, p.TempoBPM, p.TimeSig, p.Master, p.NextID, p.Audio}
 }
 
 // Empty reports whether the patch changes nothing in the project.

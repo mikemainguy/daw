@@ -882,6 +882,168 @@ int engine_device_name (engine_t* e, char* out, int32_t out_len)
     });
 }
 
+static int writeJSON (engine* e, const juce::var& v, char* out, int32_t out_len)
+{
+    auto text = juce::JSON::toString (v, true);
+    auto bytes = text.getNumBytesAsUTF8();
+
+    if ((int64_t) bytes + 1 > (int64_t) out_len)
+    {
+        e->setError ("output buffer too small: need " + std::to_string (bytes + 1));
+        return ENGINE_ERR_BAD_ARG;
+    }
+
+    text.copyToUTF8 (out, (size_t) out_len);
+    return ENGINE_OK;
+}
+
+static juce::var toVar (const juce::StringArray& a)
+{
+    juce::Array<juce::var> out;
+    for (auto& s : a)
+        out.add (s);
+    return out;
+}
+
+int engine_list_devices (engine_t* e, char* out, int32_t out_len)
+{
+    if (out == nullptr || out_len <= 0)
+        return ENGINE_ERR_BAD_ARG;
+
+    return onMessageThread (e, [&]() -> int
+    {
+        auto& dm = e->tracktionEngine->getDeviceManager().deviceManager;
+        juce::Array<juce::var> types;
+
+        for (auto* type : dm.getAvailableDeviceTypes())
+        {
+            type->scanForDevices();
+            auto ins = type->getDeviceNames (true);
+            auto outs = type->getDeviceNames (false);
+            auto obj = new juce::DynamicObject();
+            obj->setProperty ("type", type->getTypeName());
+            obj->setProperty ("inputs", toVar (ins));
+            obj->setProperty ("outputs", toVar (outs));
+            obj->setProperty ("defaultInput", ins[type->getDefaultDeviceIndex (true)]);
+            obj->setProperty ("defaultOutput", outs[type->getDefaultDeviceIndex (false)]);
+            types.add (juce::var (obj));
+        }
+
+        return writeJSON (e, types, out, out_len);
+    });
+}
+
+int engine_current_device (engine_t* e, char* out, int32_t out_len)
+{
+    if (out == nullptr || out_len <= 0)
+        return ENGINE_ERR_BAD_ARG;
+
+    return onMessageThread (e, [&]() -> int
+    {
+        auto& dm = e->tracktionEngine->getDeviceManager().deviceManager;
+        auto setup = dm.getAudioDeviceSetup();
+        auto obj = new juce::DynamicObject();
+        obj->setProperty ("type", dm.getCurrentAudioDeviceType());
+        obj->setProperty ("input", "");
+        obj->setProperty ("output", "");
+
+        if (auto* dev = dm.getCurrentAudioDevice())
+        {
+            obj->setProperty ("input", setup.inputDeviceName);
+            obj->setProperty ("output", setup.outputDeviceName);
+            obj->setProperty ("sampleRate", dev->getCurrentSampleRate());
+            obj->setProperty ("bufferSize", dev->getCurrentBufferSizeSamples());
+            obj->setProperty ("inputChannels", dev->getActiveInputChannels().countNumberOfSetBits());
+            obj->setProperty ("outputChannels", dev->getActiveOutputChannels().countNumberOfSetBits());
+
+            juce::Array<juce::var> rates, sizes;
+            for (auto r : dev->getAvailableSampleRates())  rates.add (r);
+            for (auto b : dev->getAvailableBufferSizes())  sizes.add (b);
+            obj->setProperty ("sampleRates", rates);
+            obj->setProperty ("bufferSizes", sizes);
+        }
+
+        return writeJSON (e, juce::var (obj), out, out_len);
+    });
+}
+
+int engine_open_device (engine_t* e, const engine_device_setup_t* d)
+{
+    if (d == nullptr || d->sample_rate < 0 || d->buffer_size < 0)
+        return ENGINE_ERR_BAD_ARG;
+
+    auto str = [] (const char* s) { return s != nullptr ? juce::String::fromUTF8 (s) : juce::String(); };
+    auto typeName = str (d->type), inName = str (d->input), outName = str (d->output);
+
+    return onMessageThread (e, [&]() -> int
+    {
+        auto& dm = e->tracktionEngine->getDeviceManager().deviceManager;
+        juce::AudioIODeviceType* type = nullptr;
+
+        for (auto* t : dm.getAvailableDeviceTypes())
+            if (typeName.isEmpty() ? t->getTypeName() == dm.getCurrentAudioDeviceType()
+                                   : t->getTypeName() == typeName)
+                type = t;
+
+        if (type == nullptr)
+        {
+            e->setError (("no audio device type \"" + typeName + "\"").toStdString());
+            return ENGINE_ERR;
+        }
+
+        type->scanForDevices();
+        auto ins = type->getDeviceNames (true), outs = type->getDeviceNames (false);
+
+        auto pick = [&] (const juce::String& want, const juce::StringArray& names, bool isInput,
+                         juce::String& result) -> bool
+        {
+            if (want.isEmpty())
+                result = names[type->getDefaultDeviceIndex (isInput)];
+            else if (isInput && want == "none")
+                result = {};
+            else if (names.contains (want))
+                result = want;
+            else
+            {
+                e->setError (((isInput ? "no input device \"" : "no output device \"") + want + "\"").toStdString());
+                return false;
+            }
+            return true;
+        };
+
+        juce::String in, outDev;
+        if (! pick (inName, ins, true, in) || ! pick (outName, outs, false, outDev))
+            return ENGINE_ERR;
+
+        if (type->getTypeName() != dm.getCurrentAudioDeviceType())
+            dm.setCurrentAudioDeviceType (type->getTypeName(), true);
+
+        auto setup = dm.getAudioDeviceSetup();
+        setup.inputDeviceName = in;
+        setup.outputDeviceName = outDev;
+        setup.sampleRate = d->sample_rate;     // 0: the device's own choice
+        setup.bufferSize = d->buffer_size;
+        setup.useDefaultInputChannels = true;
+        setup.useDefaultOutputChannels = true;
+
+        auto err = dm.setAudioDeviceSetup (setup, true);
+
+        if (err.isNotEmpty())
+        {
+            e->setError (err.toStdString());
+            return ENGINE_ERR;
+        }
+
+        if (dm.getCurrentAudioDevice() == nullptr)
+        {
+            e->setError ("the device did not open");
+            return ENGINE_ERR;
+        }
+
+        return ENGINE_OK;
+    });
+}
+
 int engine_get_meters (engine_t* e, engine_meters_t* out,
                        engine_track_meter_t* tracks, int32_t max_tracks, int32_t* num_tracks)
 {

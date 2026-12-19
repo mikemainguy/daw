@@ -20,6 +20,8 @@ import (
 
 	"github.com/coder/websocket"
 
+	"daw/audiodev"
+	"daw/engine"
 	"daw/internal/fakeengine"
 	"daw/meters"
 	"daw/peaks"
@@ -31,6 +33,7 @@ type harness struct {
 	t    *testing.T
 	fake *fakeengine.Engine
 	sess *session.Session
+	srv  *Server
 	ts   *httptest.Server
 }
 
@@ -50,7 +53,7 @@ func newHarness(t *testing.T) *harness {
 	srv.SetDevice("Fake: Device")
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
-	return &harness{t, fake, sess, ts}
+	return &harness{t, fake, sess, srv, ts}
 }
 
 // wsClient is a headless client doing what web/src/session.ts does: keep a model
@@ -146,7 +149,7 @@ func decodeTrackIDs(b []byte) []float64 {
 // applyPatch: the same algorithm as web/src/protocol.ts applyPatch.
 func applyPatch(p *project.Project, m *session.Patch) {
 	if m.Set != nil {
-		p.Name, p.TempoBPM, p.TimeSig, p.Master, p.NextID = m.Set.Name, m.Set.TempoBPM, m.Set.TimeSig, m.Set.Master, m.Set.NextID
+		p.Name, p.TempoBPM, p.TimeSig, p.Master, p.NextID, p.Audio = m.Set.Name, m.Set.TempoBPM, m.Set.TimeSig, m.Set.Master, m.Set.NextID, m.Set.Audio
 	}
 	for _, id := range m.Removed {
 		p.Tracks = slices.DeleteFunc(p.Tracks, func(t project.Track) bool { return t.ID == id })
@@ -365,5 +368,50 @@ func TestTransport(t *testing.T) {
 	c.do(map[string]any{"type": "stop"})
 	if _, playing, _ := h.fake.State(); playing {
 		t.Fatal("still playing")
+	}
+}
+
+func TestAudioDevices(t *testing.T) {
+	h := newHarness(t)
+	h.fake.SetDevices([]engine.DeviceType{{
+		Type: "CoreAudio", Inputs: []string{"Mic", "Yeti"}, Outputs: []string{"Speakers", "Yeti"},
+		DefaultInput: "Mic", DefaultOutput: "Speakers",
+	}})
+	settings := filepath.Join(t.TempDir(), "settings.json")
+	mgr, err := audiodev.New(h.fake, settings, project.Audio{BufferSize: 128})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.SetListener(h.srv.SetAudioState)
+	h.srv.SetAudio(mgr)
+	h.sess.SetAudioHook(func(a *project.Audio) { _ = mgr.SetProject(a) })
+
+	c := h.dial()
+	c.waitFor(func() bool { return c.p != nil && c.status["audio"] != nil }, "snapshot and device state")
+	device := func() string { return c.status["device"].(string) } // call inside waitFor (holds c.mu)
+	c.waitFor(func() bool { return device() == "CoreAudio: Speakers" }, "system default device")
+
+	if res := c.do(map[string]any{"type": "setUserAudio", "audio": map[string]any{"input": "Yeti", "output": "Yeti"}}); res["ok"] != true {
+		t.Fatal(res)
+	}
+	c.waitFor(func() bool { return device() == "CoreAudio: Yeti" }, "user default applied")
+	if s, _ := audiodev.LoadSettings(settings); s.Audio.Output != "Yeti" {
+		t.Fatalf("not saved: %+v", s)
+	}
+
+	// The project override wins, is part of the model, and undo takes it back.
+	if res := c.do(map[string]any{"type": "setProjectAudio", "audio": map[string]any{"output": "Speakers"}}); res["ok"] != true {
+		t.Fatal(res)
+	}
+	c.waitFor(func() bool { return device() == "CoreAudio: Speakers" }, "project override applied")
+	c.waitFor(func() bool { return c.p.Audio != nil && c.p.Audio.Output == "Speakers" }, "override in the model")
+	c.do(map[string]any{"type": "undo"})
+	c.waitFor(func() bool { return device() == "CoreAudio: Yeti" }, "undo back to the user default")
+
+	if res := c.do(map[string]any{"type": "setUserAudio", "audio": map[string]any{"bufferSize": 1}}); res["ok"] == true {
+		t.Fatal("buffer size 1 accepted")
+	}
+	if res := c.do(map[string]any{"type": "scanDevices"}); res["ok"] != true {
+		t.Fatal(res)
 	}
 }

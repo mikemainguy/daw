@@ -91,6 +91,8 @@ type Session struct {
 	info     Info
 	listener Listener
 
+	audioHook func(*project.Audio)
+
 	undo, redo []step
 	gesture    string           // gesture of the last edit; equal ones coalesce
 	saved      *project.Project // the model as last saved/opened; Dirty is model != saved
@@ -111,6 +113,25 @@ func (s *Session) SetListener(l Listener) {
 	s.mu.Lock()
 	s.listener = l
 	s.mu.Unlock()
+}
+
+// SetAudioHook is called (with the session lock held) with the project's device
+// override whenever it changes: an edit, undo/redo, new or open. The hook copes
+// with devices that are missing; it cannot fail the edit.
+func (s *Session) SetAudioHook(h func(*project.Audio)) {
+	s.mu.Lock()
+	s.audioHook = h
+	if h != nil {
+		h(s.model.Audio)
+	}
+	s.mu.Unlock()
+}
+
+func (s *Session) audioChanged(a, b *project.Audio) {
+	if s.audioHook == nil || (a == nil && b == nil) || (a != nil && b != nil && *a == *b) {
+		return
+	}
+	s.audioHook(b)
 }
 
 // Snapshot returns the current state (a deep copy).
@@ -241,7 +262,9 @@ func (s *Session) transition(next *project.Project) (*Patch, error) {
 	if err := s.reconcile(s.model, next); err != nil {
 		return nil, err
 	}
+	prev := s.model
 	s.model = next
+	s.audioChanged(prev.Audio, next.Audio)
 	return patch, nil
 }
 
@@ -304,7 +327,12 @@ func (s *Session) install(p *project.Project, dir string, untitled bool) error {
 	if s.model != nil && s.info.Untitled && s.info.Path != dir {
 		removeUntitled(s.info.Path) // its unsaved edits are abandoned
 	}
+	var prevAudio *project.Audio
+	if s.model != nil {
+		prevAudio = s.model.Audio
+	}
 	s.model, s.saved = p, p
+	s.audioChanged(prevAudio, p.Audio)
 	s.undo, s.redo, s.gesture = nil, nil, ""
 	s.refreshHistoryInfo()
 	s.info.Path, s.info.Untitled, s.info.Dirty = dir, untitled, false

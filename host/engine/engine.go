@@ -16,6 +16,8 @@ package engine
 import "C"
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"unsafe"
@@ -271,6 +273,88 @@ func (e *Engine) DeviceName() (string, error) {
 		return "", err
 	}
 	return C.GoString(&buf[0]), nil
+}
+
+// DeviceType is one audio driver (e.g. CoreAudio) and the devices it offers.
+type DeviceType struct {
+	Type          string   `json:"type"`
+	Inputs        []string `json:"inputs"`
+	Outputs       []string `json:"outputs"`
+	DefaultInput  string   `json:"defaultInput"`
+	DefaultOutput string   `json:"defaultOutput"`
+}
+
+// DeviceInfo is the open device. Input and Output are "" when nothing is open.
+type DeviceInfo struct {
+	Type           string    `json:"type"`
+	Input          string    `json:"input"`
+	Output         string    `json:"output"`
+	SampleRate     float64   `json:"sampleRate"`
+	BufferSize     int       `json:"bufferSize"`
+	InputChannels  int       `json:"inputChannels"`
+	OutputChannels int       `json:"outputChannels"`
+	SampleRates    []float64 `json:"sampleRates"`
+	BufferSizes    []int     `json:"bufferSizes"`
+}
+
+// DeviceSetup asks for a device. Empty Type keeps the current driver; an empty
+// Input/Output name means the driver's system default; Input "none" opens no
+// input; zero SampleRate/BufferSize let the device choose.
+type DeviceSetup struct {
+	Type, Input, Output string
+	SampleRate          float64
+	BufferSize          int
+}
+
+// NoInput as DeviceSetup.Input opens the output only.
+const NoInput = "none"
+
+func (e *Engine) jsonCall(call func(out *C.char, n C.int32_t) C.int, v any) error {
+	buf := make([]byte, 64<<10)
+	if err := e.err(call((*C.char)(unsafe.Pointer(&buf[0])), C.int32_t(len(buf)))); err != nil {
+		return err
+	}
+	n := bytes.IndexByte(buf, 0)
+	if n < 0 {
+		return errors.New("engine: unterminated JSON")
+	}
+	return json.Unmarshal(buf[:n], v)
+}
+
+// Devices rescans and lists every driver's devices.
+func (e *Engine) Devices() ([]DeviceType, error) {
+	var out []DeviceType
+	err := e.jsonCall(func(p *C.char, n C.int32_t) C.int { return C.engine_list_devices(e.h, p, n) }, &out)
+	return out, err
+}
+
+// CurrentDevice describes the open device.
+func (e *Engine) CurrentDevice() (DeviceInfo, error) {
+	var out DeviceInfo
+	err := e.jsonCall(func(p *C.char, n C.int32_t) C.int { return C.engine_current_device(e.h, p, n) }, &out)
+	return out, err
+}
+
+// OpenDevice switches the audio device; playback continues on the new one.
+func (e *Engine) OpenDevice(d DeviceSetup) error {
+	cs := func(s string) *C.char {
+		if s == "" {
+			return nil
+		}
+		return C.CString(s)
+	}
+	setup := C.engine_device_setup_t{
+		_type: cs(d.Type), input: cs(d.Input), output: cs(d.Output),
+		sample_rate: C.double(d.SampleRate), buffer_size: C.int32_t(d.BufferSize),
+	}
+	defer func() {
+		for _, p := range []*C.char{setup._type, setup.input, setup.output} {
+			if p != nil {
+				C.free(unsafe.Pointer(p))
+			}
+		}
+	}()
+	return e.err(C.engine_open_device(e.h, &setup))
 }
 
 // ReadMeters fills m. It never blocks on the message thread; ErrBusy means

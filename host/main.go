@@ -15,9 +15,11 @@ import (
 	"syscall"
 	"time"
 
+	"daw/audiodev"
 	"daw/engine"
 	"daw/meters"
 	"daw/peaks"
+	"daw/project"
 	"daw/server"
 	"daw/session"
 )
@@ -30,7 +32,8 @@ func main() {
 	addr := flag.String("addr", "127.0.0.1:7777", "listen address")
 	projectDir := flag.String("project", "", "project bundle (.dawproj) to open on startup")
 	file := flag.String("file", "", "audio file to import into the startup project")
-	bufferSize := flag.Int("buffer", 128, "audio buffer size in samples (0 = device default)")
+	bufferSize := flag.Int("buffer", 128, "audio buffer size in samples unless your settings or the project say otherwise (0 = device default)")
+	settingsPath := flag.String("settings", "", "user settings file (default: the user config dir's daw/settings.json)")
 	statsEvery := flag.Duration("stats", 0, "log measurement stats at this interval (0 = off)")
 	flag.Parse()
 
@@ -58,10 +61,21 @@ func main() {
 	ready := make(chan struct{})
 	go func() {
 		defer close(ready)
-		if *bufferSize > 0 {
-			if err := eng.ConfigureDevice(*bufferSize, 0); err != nil {
-				log.Printf("buffer size %d: %v", *bufferSize, err)
+		if *settingsPath == "" {
+			p, err := audiodev.DefaultSettingsPath()
+			if err != nil {
+				log.Printf("settings: %v", err)
+				stop()
+				return
 			}
+			*settingsPath = p
+		}
+		devices, err := audiodev.New(eng, *settingsPath, project.Audio{BufferSize: *bufferSize})
+		if err != nil {
+			log.Printf("settings: %v (using defaults)", err)
+		}
+		if err := devices.Apply(); err != nil {
+			log.Printf("audio device: %v", err)
 		}
 		sess, err := session.New(eng)
 		if err != nil {
@@ -71,10 +85,16 @@ func main() {
 		}
 		srv = server.New(eng, sess, poller, peaks.NewService(eng))
 		httpSrv.Handler = srv.Handler()
-		if name, err := eng.DeviceName(); err == nil {
-			srv.SetDevice(name)
-			log.Printf("audio device: %s", name)
-		}
+		srv.SetAudio(devices)
+		devices.SetListener(func(st audiodev.State) {
+			srv.SetAudioState(st)
+			log.Printf("audio device: %s: %s (in: %s) %.0f Hz / %d", st.Current.Type, st.Current.Output,
+				st.Current.Input, st.Current.SampleRate, st.Current.BufferSize)
+			for _, w := range st.Warnings {
+				log.Printf("audio device: %s", w)
+			}
+		})
+		sess.SetAudioHook(func(a *project.Audio) { _ = devices.SetProject(a) })
 		if *projectDir != "" {
 			if _, err := sess.Apply(session.Command{Type: "openProject", Path: *projectDir}); err != nil {
 				log.Printf("open %s: %v", *projectDir, err)

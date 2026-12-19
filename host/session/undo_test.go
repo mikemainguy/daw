@@ -249,3 +249,51 @@ func TestRandomEditsWithUndo(t *testing.T) {
 		t.Fatalf("%d resyncs", c.resyncs)
 	}
 }
+
+func TestProjectAudioOverride(t *testing.T) {
+	s, f, c := newSession(t)
+	var applied []*project.Audio
+	s.SetAudioHook(func(a *project.Audio) { applied = append(applied, a) })
+	if len(applied) != 1 || applied[0] != nil {
+		t.Fatalf("hook not primed with the current override: %v", applied)
+	}
+	yeti := project.Audio{Output: "Yeti", BufferSize: 256}
+	apply(t, s, Command{Type: "setProjectAudio", Audio: &yeti})
+	apply(t, s, Command{Type: "setTempo", BPM: ptr(99.0)}) // unrelated: no device change
+	if len(applied) != 2 || *applied[1] != yeti || !s.info.Dirty {
+		t.Fatalf("applied %v, info %+v", applied, s.info)
+	}
+	if _, err := s.Apply(Command{Type: "setProjectAudio", Audio: &project.Audio{BufferSize: 7}}); err == nil {
+		t.Fatal("buffer size 7 accepted")
+	}
+	checkAll(t, s, f, c)
+
+	apply(t, s, Command{Type: "undo"})
+	apply(t, s, Command{Type: "undo"})
+	if len(applied) != 3 || applied[2] != nil || s.model.Audio != nil {
+		t.Fatalf("undo did not clear the override: %v", applied)
+	}
+	apply(t, s, Command{Type: "redo"})
+	if len(applied) != 4 || *applied[3] != yeti {
+		t.Fatalf("redo did not restore it: %v", applied)
+	}
+	checkAll(t, s, f, c)
+
+	// Saved with the project and applied again on open.
+	dest := filepath.Join(t.TempDir(), "Dev"+project.BundleExt)
+	apply(t, s, Command{Type: "saveProjectAs", Path: dest})
+	apply(t, s, Command{Type: "newProject"})
+	if applied[len(applied)-1] != nil {
+		t.Fatal("new project kept the override")
+	}
+	apply(t, s, Command{Type: "openProject", Path: dest})
+	if a := applied[len(applied)-1]; a == nil || *a != yeti {
+		t.Fatalf("open did not apply the saved override: %v", a)
+	}
+	// An empty override clears it.
+	apply(t, s, Command{Type: "setProjectAudio", Audio: &project.Audio{}})
+	if s.model.Audio != nil || applied[len(applied)-1] != nil {
+		t.Fatal("empty override not cleared")
+	}
+	checkAll(t, s, f, c)
+}

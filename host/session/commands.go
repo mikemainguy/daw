@@ -18,24 +18,25 @@ type Command struct {
 	// edits with the same non-empty gesture are one undo step.
 	Gesture string `json:"gesture,omitempty"`
 
-	Path    string   `json:"path,omitempty"`
-	Name    *string  `json:"name,omitempty"`
-	Color   *string  `json:"color,omitempty"`
-	Index   *int     `json:"index,omitempty"`
-	TrackID int64    `json:"trackId,omitempty"`
-	ClipID  int64    `json:"clipId,omitempty"`
-	Source  string   `json:"source,omitempty"`
-	Start   *float64 `json:"start,omitempty"`
-	Offset  *float64 `json:"offset,omitempty"`
-	Length  *float64 `json:"length,omitempty"`
-	GainDB  *float64 `json:"gainDb,omitempty"`
-	Pan     *float64 `json:"pan,omitempty"`
-	Mute    *bool    `json:"mute,omitempty"`
-	Solo    *bool    `json:"solo,omitempty"`
-	BPM     *float64 `json:"bpm,omitempty"`
-	Num     *int     `json:"num,omitempty"`
-	Den     *int     `json:"den,omitempty"`
-	On      bool     `json:"on,omitempty"`
+	Path    string         `json:"path,omitempty"`
+	Name    *string        `json:"name,omitempty"`
+	Color   *string        `json:"color,omitempty"`
+	Index   *int           `json:"index,omitempty"`
+	TrackID int64          `json:"trackId,omitempty"`
+	ClipID  int64          `json:"clipId,omitempty"`
+	Source  string         `json:"source,omitempty"`
+	Start   *float64       `json:"start,omitempty"`
+	Offset  *float64       `json:"offset,omitempty"`
+	Length  *float64       `json:"length,omitempty"`
+	GainDB  *float64       `json:"gainDb,omitempty"`
+	Pan     *float64       `json:"pan,omitempty"`
+	Mute    *bool          `json:"mute,omitempty"`
+	Solo    *bool          `json:"solo,omitempty"`
+	BPM     *float64       `json:"bpm,omitempty"`
+	Num     *int           `json:"num,omitempty"`
+	Den     *int           `json:"den,omitempty"`
+	On      bool           `json:"on,omitempty"`
+	Audio   *project.Audio `json:"audio,omitempty"`
 }
 
 type editFunc func(s *Session, p *project.Project, c Command) (Result, error)
@@ -164,6 +165,17 @@ var edits = map[string]editFunc{
 	// setMaster {gainDb}
 	"setMaster": func(_ *Session, p *project.Project, c Command) (Result, error) {
 		set(&p.Master.GainDB, c.GainDB)
+		return Result{}, nil
+	},
+	// setProjectAudio {audio?}: the project's device override; none (or an empty
+	// one) clears it, so the user's default applies.
+	"setProjectAudio": func(_ *Session, p *project.Project, c Command) (Result, error) {
+		if c.Audio == nil || c.Audio.IsZero() {
+			p.Audio = nil
+			return Result{}, nil
+		}
+		a := *c.Audio
+		p.Audio = &a
 		return Result{}, nil
 	},
 	// renameProject {name}

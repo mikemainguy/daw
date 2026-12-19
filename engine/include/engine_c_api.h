@@ -110,6 +110,29 @@ const char* engine_last_error(engine_t*);   /* valid until next call on this han
 int engine_configure_device(engine_t*, int32_t buffer_size, double sample_rate);
 int engine_device_name(engine_t*, char* out, int32_t out_len);
 
+/* Device selection. JSON out-parameters are NUL-terminated UTF-8; when out_len is
+   too small they fail with ENGINE_ERR_BAD_ARG.
+
+   engine_list_devices rescans and writes
+     [{"type":"CoreAudio","inputs":[..],"outputs":[..],"defaultInput":"..","defaultOutput":".."}, ..]
+   engine_current_device writes
+     {"type","input","output","sampleRate","bufferSize","inputChannels","outputChannels",
+      "sampleRates":[..],"bufferSizes":[..]}   ("" names when nothing is open)
+   engine_open_device opens a device; a NULL or empty type keeps the current type,
+   a NULL or empty input/output name means that type's system default, and
+   input "none" opens no input. 0 sample_rate / buffer_size let the device choose. */
+typedef struct {
+    const char* type;
+    const char* input;
+    const char* output;
+    double      sample_rate;
+    int32_t     buffer_size;
+} engine_device_setup_t;
+
+int engine_list_devices(engine_t*, char* out, int32_t out_len);
+int engine_current_device(engine_t*, char* out, int32_t out_len);
+int engine_open_device(engine_t*, const engine_device_setup_t* setup);
+
 /* Edit structure (any thread, marshalled). engine_build_edit replaces the current
  * Edit with one built from the description, in a single message-thread call. */
 int engine_build_edit(engine_t*, const engine_edit_desc_t*);

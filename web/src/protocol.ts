@@ -31,6 +31,46 @@ export type Project = {
   master: { gainDb: number };
   tracks: Track[];
   nextId: number;
+  /** device override for this project; absent: the user's default applies */
+  audio?: AudioPref | null;
+};
+
+/** A device preference; empty fields defer to the next level (project → user → system). */
+export type AudioPref = {
+  type?: string;
+  /** device name, or "none" for no input */
+  input?: string;
+  output?: string;
+  sampleRate?: number;
+  bufferSize?: number;
+};
+
+export type DeviceType = {
+  type: string;
+  inputs: string[];
+  outputs: string[];
+  defaultInput: string;
+  defaultOutput: string;
+};
+
+export type DeviceInfo = {
+  type: string;
+  input: string;
+  output: string;
+  sampleRate: number;
+  bufferSize: number;
+  inputChannels: number;
+  outputChannels: number;
+  sampleRates: number[] | null;
+  bufferSizes: number[] | null;
+};
+
+export type AudioState = {
+  current: DeviceInfo;
+  available: DeviceType[];
+  user: AudioPref;
+  project: AudioPref | null;
+  warnings: string[] | null;
 };
 
 export type Info = {
@@ -57,7 +97,7 @@ export type Patch = {
   order?: number[];
 };
 
-export type Status = { type: "status"; device: string };
+export type Status = { type: "status"; device: string; audio?: AudioState };
 
 export type Result = {
   type: "result";
@@ -130,12 +170,15 @@ export type Command =
   // global
   | { type: "setTempo"; bpm?: number; num?: number; den?: number }
   | ({ type: "setMaster"; gainDb: number } & Gesture)
+  | { type: "setProjectAudio"; audio?: AudioPref }
   | { type: "loop"; on: boolean }
   // transport & housekeeping (not part of the model)
   | { type: "play" }
   | { type: "stop" }
   | { type: "seek"; sec: number }
   | { type: "sync" }
+  | { type: "setUserAudio"; audio: AudioPref }
+  | { type: "scanDevices" }
   | { type: "latency"; samples: number[] };
 
 export type TrackMeter = {

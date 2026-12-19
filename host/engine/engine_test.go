@@ -430,3 +430,57 @@ func TestSixteenTrackMeters(t *testing.T) {
 		t.Fatalf("xruns: %d → %d", x0, x)
 	}
 }
+
+func TestDevices(t *testing.T) {
+	types, err := eng.Devices()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ca *DeviceType
+	for i := range types {
+		t.Logf("%s: %d inputs, %d outputs; default %q / %q", types[i].Type, len(types[i].Inputs),
+			len(types[i].Outputs), types[i].DefaultInput, types[i].DefaultOutput)
+		if types[i].Type == "CoreAudio" {
+			ca = &types[i]
+		}
+	}
+	if ca == nil || len(ca.Outputs) == 0 || ca.DefaultOutput == "" {
+		t.Fatalf("no CoreAudio outputs: %+v", types)
+	}
+	before, err := eng.CurrentDevice()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = eng.OpenDevice(DeviceSetup{Type: before.Type, Input: before.Input, Output: before.Output, BufferSize: 128})
+	})
+
+	if err := eng.OpenDevice(DeviceSetup{Type: "CoreAudio", BufferSize: 128}); err != nil {
+		t.Fatal(err)
+	}
+	cur, err := eng.CurrentDevice()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("opened %+v", cur)
+	if cur.Output != ca.DefaultOutput || cur.BufferSize != 128 || cur.SampleRate <= 0 || cur.OutputChannels == 0 ||
+		len(cur.SampleRates) == 0 || len(cur.BufferSizes) == 0 {
+		t.Fatalf("default device: %+v (default output %q)", cur, ca.DefaultOutput)
+	}
+	if err := eng.OpenDevice(DeviceSetup{Type: "CoreAudio", Input: NoInput, BufferSize: 128}); err != nil {
+		t.Fatal(err)
+	}
+	if cur, _ := eng.CurrentDevice(); cur.Input != "" || cur.InputChannels != 0 {
+		t.Fatalf("input not closed: %+v", cur)
+	}
+
+	// Bad requests fail and leave the open device alone.
+	for _, d := range []DeviceSetup{{Output: "No Such Device 42"}, {Type: "NoSuchDriver"}} {
+		if err := eng.OpenDevice(d); err == nil {
+			t.Fatalf("%+v accepted", d)
+		}
+	}
+	if after, _ := eng.CurrentDevice(); after.Output != cur.Output {
+		t.Fatalf("a refused request changed the device: %+v", after)
+	}
+}

@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { AudioSettings } from "./AudioSettings";
 import { Meters } from "./Meters";
 import { Tracks, projectLength } from "./Tracks";
 import { newGesture } from "./protocol";
@@ -63,6 +64,8 @@ export function App() {
   const [path, setPath] = useState("");
   const [playing, setPlaying] = useState(false);
   const masterGesture = useRef<string | undefined>(undefined);
+  const [showAudio, setShowAudio] = useState(false);
+  const closeAudio = useCallback(() => setShowAudio(false), []);
 
   // Mirror the engine's transport state for the button label (cheap: only on change).
   useEffect(() => {
@@ -79,6 +82,7 @@ export function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const t = e.target;
+      if (t instanceof HTMLSelectElement && e.code === "Space") return;
       if (t instanceof HTMLInputElement && t.type !== "range" && t.type !== "checkbox") return; // typing
       if (t instanceof HTMLInputElement && e.code === "Space") return; // let a focused control have Space
       if (e.code === "Space") {
@@ -145,12 +149,20 @@ export function App() {
         >
           ↷
         </button>
-        <div className={`conn ${session.connected ? "on" : "off"}`}>
+        <button
+          className={`conn ${session.connected ? "on" : "off"}`}
+          title="Audio devices"
+          disabled={!status?.audio}
+          onClick={() => setShowAudio(true)}
+        >
           {session.connected ? status?.device || "connected" : "disconnected"}
-        </div>
+        </button>
       </header>
 
       {session.error && <div className="error">{session.error}</div>}
+      {showAudio && status?.audio && (
+        <AudioSettings state={status.audio} project={project?.audio ?? null} onClose={closeAudio} />
+      )}
 
       <section className="transport">
         <button className="play" disabled={!hasAudio} onClick={() => session.send({ type: playing ? "stop" : "play" })}>
