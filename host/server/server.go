@@ -85,6 +85,7 @@ type Server struct {
 	mu      sync.Mutex
 	status  Status
 	audio   AudioDevices
+	rescan  func()
 	clients map[*client]struct{}
 
 	latMu      sync.Mutex
@@ -102,6 +103,28 @@ func New(t Transport, sess *session.Session, p *meters.Poller, pk *peaks.Service
 	s.status.InputStatus = []engine.InputStatus{}
 	sess.SetListener(s.publish)
 	return s
+}
+
+// SetRescan installs what POST /api/plugins/rescan starts (a full plugin
+// rescan, in the background).
+func (s *Server) SetRescan(fn func()) {
+	s.mu.Lock()
+	s.rescan = fn
+	s.mu.Unlock()
+}
+
+// POST /api/plugins/rescan: progress shows in info.pluginScan; info.effectsVersion
+// changes when the catalogue does.
+func (s *Server) handleRescan(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	fn := s.rescan
+	s.mu.Unlock()
+	if fn == nil {
+		http.Error(w, "plugin scanning is not available", http.StatusServiceUnavailable)
+		return
+	}
+	fn()
+	w.WriteHeader(http.StatusAccepted)
 }
 
 // SetAudio installs the device chooser for setUserAudio/scanDevices; its
@@ -218,6 +241,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/import", s.handleImport)
 	mux.HandleFunc("GET /api/project", s.handleProject)
 	mux.HandleFunc("GET /api/effects", s.handleEffects)
+	mux.HandleFunc("POST /api/plugins/rescan", s.handleRescan)
 	mux.HandleFunc("GET /api/stats", s.handleStats)
 	return mux
 }

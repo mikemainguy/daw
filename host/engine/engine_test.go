@@ -9,11 +9,14 @@ package engine
 // on another goroutine and pumps RunLoop itself, exactly as main.go does.
 
 import (
+	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -27,6 +30,17 @@ func init() { runtime.LockOSThread() }
 var eng *Engine
 
 func TestMain(m *testing.M) {
+	// The scan child (scanInChild): instantiate one plugin and print what it is.
+	if spec := os.Getenv("DAW_SCAN_PLUGIN"); spec != "" {
+		format, id, _ := strings.Cut(spec, "|")
+		sp, err := ScanPlugin(format, id)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+		json.NewEncoder(os.Stdout).Encode(sp)
+		os.Exit(0)
+	}
 	if os.Getenv("DAW_AUDIO_TESTS") == "" {
 		os.Exit(0) // nothing to do without the device; see the package comment
 	}
@@ -1136,5 +1150,87 @@ func TestEffectsDryTakeWetMonitor(t *testing.T) {
 				t.Errorf("monitored reverb tail %.1f dB, burst %.1f dB: the input does not reach the effects", tailDB, burstDB)
 			}
 		}
+	}
+}
+
+// scanInChild scans a plugin the way the host does: in a process of its own.
+func scanInChild(t *testing.T, format, id string) ScannedPlugin {
+	t.Helper()
+	cmd := exec.Command(os.Args[0])
+	cmd.Env = append(os.Environ(), "DAW_SCAN_PLUGIN="+format+"|"+id)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("scan %s: %v: %s", id, err, stderr.String())
+	}
+	var sp ScannedPlugin
+	must(t, json.Unmarshal(out, &sp))
+	return sp
+}
+
+// Acceptance (iss-hm0wkg6): an AU effect is listed, scanned out of process,
+// loaded into a track's chain, heard, bypassed, and its state read back.
+func TestAUEffect(t *testing.T) {
+	const lowpass = "AudioUnit:Effects/aufx,lpas,appl" // Apple's AULowpass, on every Mac
+	ids, err := eng.ListPlugins()
+	must(t, err)
+	if !slices.Contains(ids, lowpass) || len(ids) < 10 {
+		t.Fatalf("plugins %v: want AULowpass among them", ids)
+	}
+	sp := scanInChild(t, "AudioUnit", lowpass)
+	var cutoff string
+	for _, p := range sp.Params {
+		if strings.Contains(strings.ToLower(p.Name), "cutoff") {
+			cutoff = p.ID
+		}
+	}
+	if sp.Name != "AULowpass" || sp.Desc == "" || cutoff == "" {
+		t.Fatalf("scanned %+v", sp)
+	}
+	t.Logf("scanned %s by %s: %d params, cutoff id %q", sp.Name, sp.Manufacturer, len(sp.Params), cutoff)
+
+	typ := PluginPrefix + sp.Identifier
+	must(t, eng.SetPlugins([]string{sp.Desc}))
+
+	tone := writeTone(t, "hiss.wav", 4, 5000, 0.25)
+	must(t, eng.BuildEdit(EditDesc{TempoBPM: 120, TimeSigNum: 4, TimeSigDen: 4, MasterGainDB: testMasterDB,
+		Tracks: []TrackDesc{{ID: 1}}, Clips: []ClipDesc{{ID: 10, TrackID: 1, Path: tone, LengthSec: 4}}}))
+	must(t, eng.SetLoopRange(0, 4))
+	must(t, eng.SetLooping(true))
+	must(t, eng.Play())
+	defer eng.Stop()
+	dry := level(t, 500*time.Millisecond, 300*time.Millisecond)
+
+	fx := EffectDesc{ID: 7, Type: typ, Params: map[string]float64{cutoff: 0}}
+	x0 := xruns(t)
+	must(t, eng.SetTrack(TrackDesc{ID: 1, Effects: []EffectDesc{fx}}))
+	filtered := level(t, 500*time.Millisecond, 300*time.Millisecond)
+	fx.Bypass = true
+	must(t, eng.SetTrack(TrackDesc{ID: 1, Effects: []EffectDesc{fx}}))
+	bypassed := level(t, 300*time.Millisecond, 300*time.Millisecond)
+	t.Logf("5 kHz tone: dry %.1f dB, through AULowpass at its lowest cutoff %.1f dB, bypassed %.1f dB", dry, filtered, bypassed)
+	if filtered > dry-30 || math.Abs(float64(bypassed-dry)) > 1.5 {
+		t.Fatal("the lowpass should cut the tone by 30 dB or more, and bypass restore it")
+	}
+
+	states, err := eng.EffectStates()
+	must(t, err)
+	if states[7] == "" {
+		t.Fatalf("no state for the plugin: %v", states)
+	}
+	// Reloading from that state (a reopened project) keeps the setting.
+	must(t, eng.SetTrack(TrackDesc{ID: 1}))
+	fx = EffectDesc{ID: 8, Type: typ, State: states[7]}
+	must(t, eng.SetTrack(TrackDesc{ID: 1, Effects: []EffectDesc{fx}}))
+	if again := level(t, 500*time.Millisecond, 300*time.Millisecond); again > dry-30 {
+		t.Fatalf("restored from state: %.1f dB, want the cutoff kept (dry %.1f)", again, dry)
+	}
+	if x := xruns(t); x != x0 {
+		t.Logf("xruns while loading plugins: %d (graph rebuilds)", x-x0)
+	}
+	// An unscanned plugin is refused, not silently dropped.
+	if err := eng.SetTrack(TrackDesc{ID: 1, Effects: []EffectDesc{{ID: 9, Type: PluginPrefix + "AudioUnit-Nope"}}}); err == nil {
+		t.Fatal("an unknown plugin was accepted")
 	}
 }

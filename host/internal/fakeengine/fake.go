@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 
 	"daw/engine"
@@ -18,14 +19,15 @@ import (
 // among audio tracks, removing a track removes its clips) so tests can check
 // that the engine always ends up holding exactly the model.
 type Engine struct {
-	Order  []int64
-	Tracks map[int64]engine.TrackDesc
-	Clips  map[int64]engine.ClipDesc
-	Tempo  [3]float64
-	Master float32
-	Loop   [2]float64
-	Calls  []string
-	FailOn string // method name that returns an error
+	Plugins []string // descriptions given to SetPlugins; a plugin effect's type is engine.PluginPrefix+desc
+	Order   []int64
+	Tracks  map[int64]engine.TrackDesc
+	Clips   map[int64]engine.ClipDesc
+	Tempo   [3]float64
+	Master  float32
+	Loop    [2]float64
+	Calls   []string
+	FailOn  string // method name that returns an error
 	// Inputs and Armed mirror the shim's per-track input wishes.
 	Inputs map[int64]engine.InputDesc
 	Armed  map[int64]bool
@@ -79,7 +81,7 @@ func (f *Engine) BuildEdit(d engine.EditDesc) error {
 	f.Tempo = [3]float64{d.TempoBPM, float64(d.TimeSigNum), float64(d.TimeSigDen)}
 	f.Master = d.MasterGainDB
 	for _, t := range d.Tracks {
-		if err := checkEffects(t.Effects); err != nil {
+		if err := f.checkEffects(t.Effects); err != nil {
 			return err
 		}
 		f.Order = append(f.Order, t.ID)
@@ -112,7 +114,7 @@ func (f *Engine) AddTrack(t engine.TrackDesc, index int) error {
 	if _, ok := f.Tracks[t.ID]; ok {
 		return engine.ErrBadArg
 	}
-	if err := checkEffects(t.Effects); err != nil {
+	if err := f.checkEffects(t.Effects); err != nil {
 		return err
 	}
 	if index < 0 || index > len(f.Order) {
@@ -167,7 +169,7 @@ func (f *Engine) SetTrack(t engine.TrackDesc) error {
 	if _, ok := f.Tracks[t.ID]; !ok {
 		return engine.ErrBadArg
 	}
-	if err := checkEffects(t.Effects); err != nil {
+	if err := f.checkEffects(t.Effects); err != nil {
 		return err
 	}
 	f.Tracks[t.ID] = t
@@ -190,10 +192,50 @@ func (f *Engine) EffectTypes() ([]engine.EffectType, error) {
 	return slices.Clone(EffectTypes), nil
 }
 
-func checkEffects(fx []engine.EffectDesc) error {
+// Plugin is a scanned plugin as the fake's scan would report it: its Desc is
+// its identifier, so SetPlugins of it makes engine.PluginPrefix+id loadable.
+func Plugin(id, name string, params ...string) engine.ScannedPlugin {
+	p := engine.ScannedPlugin{Identifier: id, File: id, Name: name, Manufacturer: "Fake", Format: "AudioUnit", Desc: id}
+	for i, n := range params {
+		p.Params = append(p.Params, engine.PluginParam{ID: fmt.Sprint(i), Name: n, Default: 0.5})
+	}
+	return p
+}
+
+func (f *Engine) SetPlugins(descs []string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.call("SetPlugins"); err != nil {
+		return err
+	}
+	f.Plugins = slices.Clone(descs)
+	return nil
+}
+
+// EffectStates reports "state-<id>" for every loaded plugin effect.
+func (f *Engine) EffectStates() (map[int64]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.call("EffectStates"); err != nil {
+		return nil, err
+	}
+	out := map[int64]string{}
+	for _, t := range f.Tracks {
+		for _, e := range t.Effects {
+			if strings.HasPrefix(e.Type, engine.PluginPrefix) {
+				out[e.ID] = fmt.Sprintf("state-%d", e.ID)
+			}
+		}
+	}
+	return out, nil
+}
+
+func (f *Engine) checkEffects(fx []engine.EffectDesc) error {
 	seen := map[int64]bool{}
 	for _, e := range fx {
-		if e.ID <= 0 || seen[e.ID] || !slices.ContainsFunc(EffectTypes, func(t engine.EffectType) bool { return t.Type == e.Type }) {
+		known := slices.ContainsFunc(EffectTypes, func(t engine.EffectType) bool { return t.Type == e.Type }) ||
+			slices.Contains(f.Plugins, strings.TrimPrefix(e.Type, engine.PluginPrefix))
+		if e.ID <= 0 || seen[e.ID] || !known {
 			return engine.ErrBadArg
 		}
 		seen[e.ID] = true

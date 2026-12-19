@@ -129,6 +129,12 @@ var edits = map[string]editFunc{
 		var chain []project.Effect
 		for _, e := range c.Effects {
 			e = e.Clone()
+			if s.effectType(e.Type) == nil && slices.ContainsFunc(t.Effects, func(o project.Effect) bool {
+				return o.ID == e.ID && o.Type == e.Type && e.ID != 0
+			}) {
+				chain = append(chain, e) // its plugin is missing: kept as it is, not played
+				continue
+			}
 			if err := s.checkEffect(&e); err != nil {
 				return Result{}, err
 			}
@@ -313,6 +319,18 @@ func (s *Session) checkEffect(e *project.Effect) error {
 		return fmt.Errorf("effect id %d", e.ID)
 	}
 	ty := s.effectTypes[i]
+	if e.ID == 0 && ty.Kind == "plugin" && e.State == "" {
+		// A new plugin starts at its defaults, all of them in the model, so undo
+		// and reload put back exactly what was heard.
+		if e.Params == nil {
+			e.Params = map[string]float64{}
+		}
+		for _, p := range ty.Params {
+			if _, ok := e.Params[p.ID]; !ok {
+				e.Params[p.ID] = p.Default
+			}
+		}
+	}
 	for k, v := range e.Params {
 		j := slices.IndexFunc(ty.Params, func(p engine.EffectParam) bool { return p.ID == k })
 		if j < 0 {

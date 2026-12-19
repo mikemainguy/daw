@@ -21,6 +21,7 @@ import (
 	"daw/engine"
 	"daw/meters"
 	"daw/peaks"
+	"daw/plugins"
 	"daw/project"
 	"daw/server"
 	"daw/session"
@@ -31,6 +32,10 @@ import (
 func init() { runtime.LockOSThread() }
 
 func main() {
+	// A plugin scan child (iss-hm0wkg6) does that one job and exits.
+	if plugins.RunChild(os.Args) {
+		return
+	}
 	addr := flag.String("addr", "127.0.0.1:7777", "listen address")
 	projectDir := flag.String("project", "", "project bundle (.dawproj) to open on startup")
 	file := flag.String("file", "", "audio file to import into the startup project")
@@ -102,6 +107,40 @@ func main() {
 		})
 		sess.SetAudioHook(func(a *project.Audio) { _ = devices.SetProject(a) })
 		sess.SetInputsHook(func(devs []string) { _ = devices.SetTrackInputs(devs) })
+		// AU effects: what earlier scans found loads now, before any project, so
+		// its plugin effects play; new plugins are scanned in the background.
+		scanner := &plugins.Scanner{
+			Path:     filepath.Join(filepath.Dir(*settingsPath), "plugins.json"),
+			List:     eng.ListPlugins,
+			Timeout:  30 * time.Second,
+			Parallel: 4,
+			OnChange: func(l []engine.ScannedPlugin) {
+				if err := sess.SetPlugins(l); err != nil {
+					log.Printf("plugins: %v", err)
+				}
+			},
+			OnStatus: func(st plugins.Status) {
+				msg := ""
+				if st.Scanning {
+					msg = fmt.Sprintf("Scanning plugins %d/%d", st.Done, st.Total)
+				}
+				sess.SetPluginScan(msg)
+			},
+		}
+		if exe, err := os.Executable(); err == nil {
+			scanner.Exe = exe
+		}
+		if err := scanner.Load(); err != nil {
+			log.Printf("plugins: %v", err)
+		}
+		rescan := func(all bool) {
+			if err := scanner.Scan(ctx, all); err != nil {
+				log.Printf("plugins: %v", err)
+			}
+			log.Printf("plugins: %d effects available", len(scanner.Plugins()))
+		}
+		srv.SetRescan(func() { go rescan(true) })
+		go rescan(false)
 		// Crash safety: remember the open bundle; with no project named, reopen the
 		// last one if it holds unsaved changes or a cut-off recording.
 		sess.SetStatePath(filepath.Join(filepath.Dir(*settingsPath), "session.json"))

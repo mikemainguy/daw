@@ -1,7 +1,14 @@
 import { useEffect, useRef, useState } from "react";
-import { fetchPeaks, type Clip, type Input, type Peaks, type Project, type Track } from "./protocol";
+import {
+  fetchPeaks,
+  type Clip,
+  type Input,
+  type Peaks,
+  type Project,
+  type Track,
+} from "./protocol";
 import { session } from "./session";
-import { EffectsPanel } from "./Effects";
+import { EffectsPanel, useEffectTypes } from "./Effects";
 
 // Interim multitrack view: one row per track (header with mute/solo and a live
 // meter, lane with clip waveforms on a shared timeline), playhead, click to seek.
@@ -18,7 +25,10 @@ const METER_CLIP = "#f7768e";
 const MIN_DB = -60;
 
 export const projectLength = (p: Project) =>
-  p.tracks.reduce((end, t) => t.clips.reduce((e, c) => Math.max(e, c.start + c.length), end), 0);
+  p.tracks.reduce(
+    (end, t) => t.clips.reduce((e, c) => Math.max(e, c.start + c.length), end),
+    0,
+  );
 
 export function Tracks({ project }: { project: Project }) {
   const lanesRef = useRef<HTMLDivElement>(null);
@@ -26,6 +36,7 @@ export function Tracks({ project }: { project: Project }) {
   const meterRefs = useRef(new Map<number, HTMLCanvasElement>());
   const span = Math.max(10, projectLength(project) * 1.05);
   const [fxTrack, setFxTrack] = useState<number | null>(null);
+  const fxTypes = useEffectTypes();
   const fxOpen = project.tracks.find((t) => t.id === fxTrack);
 
   // One rAF loop paints the playhead and every track meter.
@@ -42,7 +53,8 @@ export function Tracks({ project }: { project: Project }) {
 
       const head = headRef.current;
       if (head) {
-        const w = Math.round(head.clientWidth * dpr), h = Math.round(head.clientHeight * dpr);
+        const w = Math.round(head.clientWidth * dpr),
+          h = Math.round(head.clientHeight * dpr);
         if (head.width !== w || head.height !== h) {
           head.width = w;
           head.height = h;
@@ -57,9 +69,11 @@ export function Tracks({ project }: { project: Project }) {
       }
 
       const peaks = new Map<number, number>();
-      for (const tm of f?.tracks ?? []) peaks.set(tm.trackId, Math.max(-100, ...tm.peakDb));
+      for (const tm of f?.tracks ?? [])
+        peaks.set(tm.trackId, Math.max(-100, ...tm.peakDb));
       for (const [id, c] of meterRefs.current) {
-        const w = Math.round(c.clientWidth * dpr), h = Math.round(c.clientHeight * dpr);
+        const w = Math.round(c.clientWidth * dpr),
+          h = Math.round(c.clientHeight * dpr);
         if (c.width !== w || c.height !== h) {
           c.width = w;
           c.height = h;
@@ -88,7 +102,9 @@ export function Tracks({ project }: { project: Project }) {
   };
 
   if (project.tracks.length === 0) {
-    return <div className="empty">Import an audio file or add a track to begin.</div>;
+    return (
+      <div className="empty">Import an audio file or add a track to begin.</div>
+    );
   }
 
   return (
@@ -105,20 +121,42 @@ export function Tracks({ project }: { project: Project }) {
             <div className="row">
               <button
                 className={`ms ${t.mute ? "on mute" : ""}`}
-                onClick={() => session.send({ type: "setTrack", trackId: t.id, mute: !t.mute })}
+                onClick={() =>
+                  session.send({
+                    type: "setTrack",
+                    trackId: t.id,
+                    mute: !t.mute,
+                  })
+                }
               >
                 M
               </button>
               <button
                 className={`ms ${t.solo ? "on solo" : ""}`}
-                onClick={() => session.send({ type: "setTrack", trackId: t.id, solo: !t.solo })}
+                onClick={() =>
+                  session.send({
+                    type: "setTrack",
+                    trackId: t.id,
+                    solo: !t.solo,
+                  })
+                }
               >
                 S
               </button>
               <ArmButton track={t} />
               <button
                 className={`fxbtn ${t.effects?.length ? "has" : ""} ${fxTrack === t.id ? "open" : ""}`}
-                title={t.effects?.length ? t.effects.map((e) => e.type).join(" → ") : "Effects"}
+                title={
+                  t.effects?.length
+                    ? t.effects
+                        .map(
+                          (e) =>
+                            fxTypes.find((x) => x.type === e.type)?.name ??
+                            "Missing plugin",
+                        )
+                        .join(" → ")
+                    : "Effects"
+                }
                 onClick={() => setFxTrack(fxTrack === t.id ? null : t.id)}
               >
                 FX{t.effects?.length ? ` ${t.effects.length}` : ""}
@@ -130,7 +168,13 @@ export function Tracks({ project }: { project: Project }) {
                   else meterRefs.current.delete(t.id);
                 }}
               />
-              <button className="x" title="Remove track" onClick={() => session.send({ type: "removeTrack", trackId: t.id })}>
+              <button
+                className="x"
+                title="Remove track"
+                onClick={() =>
+                  session.send({ type: "removeTrack", trackId: t.id })
+                }
+              >
                 ×
               </button>
             </div>
@@ -147,7 +191,9 @@ export function Tracks({ project }: { project: Project }) {
         ))}
         <canvas className="playhead" ref={headRef} />
       </div>
-      {fxOpen && <EffectsPanel track={fxOpen} onClose={() => setFxTrack(null)} />}
+      {fxOpen && (
+        <EffectsPanel track={fxOpen} onClose={() => setFxTrack(null)} />
+      )}
     </div>
   );
 }
@@ -157,7 +203,11 @@ const stacked = (clips: Clip[]) =>
   clips.slice().sort((a, b) => (a.layer ?? 0) - (b.layer ?? 0) || a.id - b.id);
 
 const inputKey = (i?: Input) =>
-  !i ? "" : i.kind === "midi" ? `m:${i.device}` : `a:${i.device}:${i.channel ?? 0}:${i.channels ?? 1}`;
+  !i
+    ? ""
+    : i.kind === "midi"
+      ? `m:${i.device}`
+      : `a:${i.device}:${i.channel ?? 0}:${i.channels ?? 1}`;
 
 type Opt = { key: string; label: string; input: Input };
 
@@ -175,10 +225,15 @@ function InputPicker({ track }: { track: Track }) {
       opts.push({ key: inputKey(input), label, input });
     };
     chans.forEach((name, i) => add(i, 1, `${i + 1}: ${name}`));
-    for (let i = 0; i + 1 < chans.length; i += 2) add(i, 2, `${i + 1}+${i + 2} stereo`);
+    for (let i = 0; i + 1 < chans.length; i += 2)
+      add(i, 2, `${i + 1}+${i + 2} stereo`);
     groups.push({ label: dev, opts });
   }
-  const midi = (inputs?.midi ?? []).map((m): Opt => ({ key: `m:${m}`, label: m, input: { kind: "midi", device: m } }));
+  const midi = (inputs?.midi ?? []).map((m): Opt => ({
+    key: `m:${m}`,
+    label: m,
+    input: { kind: "midi", device: m },
+  }));
   if (midi.length) groups.push({ label: "MIDI", opts: midi });
   const opts = groups.flatMap((g) => g.opts);
 
@@ -200,7 +255,11 @@ function InputPicker({ track }: { track: Track }) {
     >
       <option value="">No input</option>
       {foreign && (
-        <option value="x">{cur.kind === "midi" ? `MIDI: ${cur.device}` : `${cur.device} (not connected)`}</option>
+        <option value="x">
+          {cur.kind === "midi"
+            ? `MIDI: ${cur.device}`
+            : `${cur.device} (not connected)`}
+        </option>
       )}
       {groups.map((g) => (
         <optgroup key={g.label} label={g.label}>
@@ -232,7 +291,9 @@ function ArmButton({ track }: { track: Track }) {
       className={`arm ${armed ? "on" : ""} ${notReady ? "warn" : ""}`}
       disabled={!track.input || session.info?.recording}
       title={title}
-      onClick={() => session.send({ type: "armTrack", trackId: track.id, on: !armed })}
+      onClick={() =>
+        session.send({ type: "armTrack", trackId: track.id, on: !armed })
+      }
     >
       ● Arm
     </button>
@@ -248,7 +309,10 @@ function ClipView({ clip, span }: { clip: Clip; span: number }) {
     const el = ref.current!;
     const ro = new ResizeObserver(([e]) => {
       const dpr = window.devicePixelRatio || 1;
-      setPx({ w: Math.round(e.contentRect.width * dpr), h: Math.round(e.contentRect.height * dpr) });
+      setPx({
+        w: Math.round(e.contentRect.width * dpr),
+        h: Math.round(e.contentRect.height * dpr),
+      });
     });
     ro.observe(el);
     return () => ro.disconnect();
@@ -293,7 +357,10 @@ function ClipView({ clip, span }: { clip: Clip; span: number }) {
       const mid = laneH * ch + laneH / 2;
       for (let x = 0; x < px.w; x++) {
         const b0 = Math.floor((off + x * framesPerPx) / peaks.samplesPerBin);
-        const b1 = Math.max(b0 + 1, Math.floor((off + (x + 1) * framesPerPx) / peaks.samplesPerBin));
+        const b1 = Math.max(
+          b0 + 1,
+          Math.floor((off + (x + 1) * framesPerPx) / peaks.samplesPerBin),
+        );
         let lo = 1,
           hi = -1;
         for (let b = b0; b < b1 && b < peaks.numBins; b++) {
@@ -314,7 +381,10 @@ function ClipView({ clip, span }: { clip: Clip; span: number }) {
       ref={ref}
       className="clip"
       title={clip.name}
-      style={{ left: `${(clip.start / span) * 100}%`, width: `${(clip.length / span) * 100}%` }}
+      style={{
+        left: `${(clip.start / span) * 100}%`,
+        width: `${(clip.length / span) * 100}%`,
+      }}
     />
   );
 }

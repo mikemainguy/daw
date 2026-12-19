@@ -178,7 +178,7 @@ func (s *Session) applyDiff(a, b *project.Project) error {
 		t := &b.Tracks[i]
 		if inA[t.ID] == nil {
 			idx := min(i, len(order))
-			if err := e.AddTrack(trackDesc(t), idx); err != nil {
+			if err := e.AddTrack(s.trackDesc(t), idx); err != nil {
 				return err
 			}
 			order = slices.Insert(order, idx, t.ID)
@@ -198,7 +198,7 @@ func (s *Session) applyDiff(a, b *project.Project) error {
 	for i := range b.Tracks {
 		t := &b.Tracks[i]
 		if o := inA[t.ID]; o != nil && !sameMix(o, t) {
-			if err := e.SetTrack(trackDesc(t)); err != nil {
+			if err := e.SetTrack(s.trackDesc(t)); err != nil {
 				return err
 			}
 		}

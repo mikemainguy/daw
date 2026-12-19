@@ -971,7 +971,7 @@ struct engine : private juce::Timer, private te::TransportControl::Listener
 
     static void applyTrack (te::AudioTrack& t, const engine_track_desc_t& d)
     {
-        daw::fx::apply (t, daw::fx::parse (d.effects_json));
+        daw::fx::apply (t, daw::fx::parse (d.effects_json, t.edit.engine));
 
         if (auto* vp = t.getVolumePlugin())
         {
@@ -1738,6 +1738,82 @@ int engine_effect_types (engine_t* e, char* out, int32_t out_len)
         return ENGINE_ERR_BAD_ARG;
 
     return onMessageThread (e, [&]() -> int { return writeJSON (e, daw::fx::describe(), out, out_len); });
+}
+
+int engine_list_plugins (engine_t* e, char* out, int32_t out_len)
+{
+    if (out == nullptr || out_len <= 0)
+        return ENGINE_ERR_BAD_ARG;
+
+    return onMessageThread (e, [&]() -> int { return writeJSON (e, toVar (daw::plugins::listEffects()), out, out_len); });
+}
+
+int engine_scan_plugin (const char* format, const char* identifier, char* out, int32_t out_len)
+{
+    if (format == nullptr || identifier == nullptr || out == nullptr || out_len <= 0)
+        return ENGINE_ERR_BAD_ARG;
+
+    juce::initialiseNSApplication();
+    juce::ScopedJuceInitialiser_GUI juceInit;   // this (main) thread is the message thread
+    juce::String error;
+    auto v = daw::plugins::scanOne (juce::String::fromUTF8 (format), juce::String::fromUTF8 (identifier), error);
+
+    if (v.isVoid())
+    {
+        juce::String (error).copyToUTF8 (out, (size_t) out_len);
+        return ENGINE_ERR;
+    }
+
+    auto text = juce::JSON::toString (v, true);
+
+    if ((int64_t) text.getNumBytesAsUTF8() + 1 > (int64_t) out_len)
+        return ENGINE_ERR_BAD_ARG;
+
+    text.copyToUTF8 (out, (size_t) out_len);
+    return ENGINE_OK;
+}
+
+int engine_set_plugins (engine_t* e, const char* json)
+{
+    if (json == nullptr)
+        return ENGINE_ERR_BAD_ARG;
+
+    return onMessageThread (e, [&]() -> int
+    {
+        auto v = juce::JSON::parse (juce::String::fromUTF8 (json));
+
+        if (! v.isArray())
+        {
+            e->setError ("set_plugins: not a JSON array");
+            return ENGINE_ERR_BAD_ARG;
+        }
+
+        auto& known = e->tracktionEngine->getPluginManager().knownPluginList;
+
+        for (auto& item : *v.getArray())
+        {
+            juce::PluginDescription d;
+            auto xml = juce::parseXML (item.toString());
+
+            if (xml == nullptr || ! d.loadFromXml (*xml))
+            {
+                e->setError ("set_plugins: bad description");
+                return ENGINE_ERR_BAD_ARG;
+            }
+
+            known.addType (d);
+        }
+
+        return ENGINE_OK;
+    });
+}
+
+int engine_effect_states (engine_t* e, char* out, int32_t out_len)
+{
+    if (out == nullptr || out_len <= 0)
+        return ENGINE_ERR_BAD_ARG;
+
+    return withEdit (e, [&] (te::Edit& ed) -> int { return writeJSON (e, daw::fx::pluginStates (ed), out, out_len); });
 }
 
 int engine_list_devices (engine_t* e, char* out, int32_t out_len)

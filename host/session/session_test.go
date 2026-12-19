@@ -28,7 +28,7 @@ func writeAudio(t *testing.T, name string, ms uint32) string {
 // checkEngine asserts the fake engine holds exactly the session's model.
 func checkEngine(t *testing.T, s *Session, f *fakeengine.Engine) {
 	t.Helper()
-	want := editDesc(s.model, s.info.Path)
+	want := s.editDesc(s.model, s.info.Path)
 	var gotTracks []engine.TrackDesc
 	for _, id := range f.Order {
 		gotTracks = append(gotTracks, f.Tracks[id])

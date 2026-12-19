@@ -9,8 +9,14 @@
 //
 // The catalogue below is the only place that knows Tracktion's parameter names.
 // Each parameter is exposed in friendly units and converted to the plugin's own.
+// Hosted AU effects (iss-hm0wkg6) use type "plugin:<JUCE identifier string>",
+// resolved through the plugin manager's known list (engine_set_plugins). Their
+// params are keyed by the plugin's own parameter ids, values normalised 0..1;
+// "state" is the plugin's opaque state (base64), restored before the params.
 // Message thread only.
 #pragma once
+
+#include "plugins.h"
 
 #include <functional>
 #include <stdexcept>
@@ -134,14 +140,19 @@ inline juce::var describe()
 struct Wanted
 {
     int64_t id = 0;
-    const Type* type = nullptr;
+    const Type* type = nullptr;  // a built-in, or
+    std::unique_ptr<juce::PluginDescription> plugin;  // a hosted plugin
     bool bypass = false;
-    std::vector<float> values;   // per catalogue param, friendly units, clamped
+    std::vector<float> values;   // built-in: per catalogue param, friendly units, clamped
+    std::vector<std::pair<juce::String, float>> pluginValues;  // plugin: id -> 0..1
+    juce::String state;          // plugin: base64 state, or empty
 };
+
+inline const juce::String pluginPrefix = "plugin:";
 
 // Parses [{"id":5,"type":"reverb","bypass":false,"params":{"room":40}}, ..].
 // Unknown parameters are ignored; missing ones take their default.
-inline std::vector<Wanted> parse (const char* json)
+inline std::vector<Wanted> parse (const char* json, te::Engine& engine)
 {
     std::vector<Wanted> out;
 
@@ -157,10 +168,16 @@ inline std::vector<Wanted> parse (const char* json)
     {
         Wanted w;
         w.id = (int64_t) item["id"];
-        w.type = findType (item["type"].toString());
+        const auto type = item["type"].toString();
 
-        if (w.id <= 0 || w.type == nullptr)
-            throw std::invalid_argument (("effects: bad effect " + juce::JSON::toString (item, true)).toStdString());
+        if (type.startsWith (pluginPrefix))
+            w.plugin = engine.getPluginManager().knownPluginList.getTypeForIdentifierString (type.substring (pluginPrefix.length()));
+        else
+            w.type = findType (type);
+
+        if (w.id <= 0 || (w.type == nullptr && w.plugin == nullptr))
+            throw std::invalid_argument (("effects: bad effect (unknown type, or a plugin not scanned) "
+                                          + juce::JSON::toString (item, true)).toStdString());
 
         for (auto& o : out)
             if (o.id == w.id)
@@ -168,6 +185,19 @@ inline std::vector<Wanted> parse (const char* json)
 
         w.bypass = (bool) item["bypass"];
         auto params = item["params"];
+
+        if (w.plugin != nullptr)
+        {
+            w.state = item["state"].toString();
+
+            if (auto* po = params.getDynamicObject())
+                for (auto& kv : po->getProperties())
+                    if (auto v = (float) (double) kv.value; std::isfinite (v))
+                        w.pluginValues.emplace_back (kv.name.toString(), juce::jlimit (0.0f, 1.0f, v));
+
+            out.push_back (std::move (w));
+            continue;
+        }
 
         for (auto& p : w.type->params)
         {
@@ -213,6 +243,48 @@ inline void setValue (te::Plugin& plugin, const Param& p, float friendly)
     throw std::runtime_error (std::string ("effects: no parameter \"") + p.native + "\"");
 }
 
+// Sets a hosted plugin's parameters (only those that differ: no needless
+// notifications). Async-created plugins have no instance yet; they start from
+// their state and get values on the next apply.
+inline void setPluginValues (te::Plugin& plugin, const Wanted& w)
+{
+    auto* ext = dynamic_cast<te::ExternalPlugin*> (&plugin);
+    auto* pi = ext != nullptr ? ext->getAudioPluginInstance() : nullptr;
+
+    if (pi == nullptr)
+        return;
+
+    for (auto& [key, v] : w.pluginValues)
+        if (auto* p = plugins::findParam (*pi, key); p != nullptr && std::abs (p->getValue() - v) > 1.0e-6f)
+            p->setValueNotifyingHost (v);
+}
+
+// Whether an existing plugin is the effect w describes.
+inline bool sameKind (te::Plugin& p, const Wanted& w)
+{
+    if (w.plugin != nullptr)
+        return p.getPluginType() == juce::String (te::ExternalPlugin::xmlTypeName)
+            && p.state[te::IDs::filename].toString() == w.plugin->fileOrIdentifier;
+    return p.getPluginType() == juce::String (w.type->xmlType);
+}
+
+// The hosted plugins' state, flushed now: {"<effect id>": "<base64>"}.
+inline juce::var pluginStates (te::Edit& edit)
+{
+    auto obj = new juce::DynamicObject();
+
+    for (auto* t : te::getAudioTracks (edit))
+        for (auto* p : t->pluginList)
+            if (auto* ext = dynamic_cast<te::ExternalPlugin*> (p); ext != nullptr && effectId (*p) != 0
+                                                                   && ext->getAudioPluginInstance() != nullptr)
+            {
+                ext->flushPluginStateToValueTree();
+                obj->setProperty (juce::String (effectId (*p)), p->state[te::IDs::state].toString());
+            }
+
+    return juce::var (obj);
+}
+
 // Our effects on a track, in list order.
 inline std::vector<te::Plugin*> current (te::AudioTrack& t)
 {
@@ -238,7 +310,7 @@ inline bool apply (te::AudioTrack& t, const std::vector<Wanted>& wanted)
     {
         auto it = std::find_if (wanted.begin(), wanted.end(), [&] (auto& w) { return w.id == effectId (*p); });
 
-        if (it == wanted.end() || p->getPluginType() != juce::String (it->type->xmlType))
+        if (it == wanted.end() || ! sameKind (*p, *it))
         {
             p->deleteFromParent();
             reshaped = true;
@@ -259,7 +331,28 @@ inline bool apply (te::AudioTrack& t, const std::vector<Wanted>& wanted)
         // and wanted[0..i-1] are already at 0..i-1, so this one belongs at i.
         const int index = (int) i;
 
-        if (plugin == nullptr)
+        if (plugin == nullptr && w.plugin != nullptr)
+        {
+            auto v = te::ExternalPlugin::create (t.edit.engine, *w.plugin);
+            v.setProperty (idProp(), (juce::int64) w.id, nullptr);
+
+            if (w.state.isNotEmpty())
+                v.setProperty (te::IDs::state, w.state, nullptr);  // restored when it loads
+
+            plugin = t.edit.getPluginCache().createNewPlugin (v);
+
+            if (plugin == nullptr)
+                throw std::runtime_error (("effects: could not create " + w.plugin->name).toStdString());
+
+            if (auto* ext = dynamic_cast<te::ExternalPlugin*> (plugin.get());
+                ext != nullptr && ext->getAudioPluginInstance() == nullptr && ! ext->isInitialisingAsync())
+                throw std::runtime_error (("effects: " + w.plugin->name + ": " + ext->getLoadError()).toStdString());
+
+            setPluginValues (*plugin, w);
+            t.pluginList.insertPlugin (plugin, index, nullptr);
+            reshaped = true;
+        }
+        else if (plugin == nullptr)
         {
             plugin = t.edit.getPluginCache().createNewPlugin (w.type->xmlType, {});
 
@@ -281,8 +374,11 @@ inline bool apply (te::AudioTrack& t, const std::vector<Wanted>& wanted)
             reshaped = true;
         }
 
-        for (size_t k = 0; k < w.type->params.size(); ++k)
-            setValue (*plugin, w.type->params[k], w.values[k]);
+        if (w.plugin != nullptr)
+            setPluginValues (*plugin, w);
+        else
+            for (size_t k = 0; k < w.type->params.size(); ++k)
+                setValue (*plugin, w.type->params[k], w.values[k]);
 
         if (plugin->isEnabled() == w.bypass)
             plugin->setEnabled (! w.bypass);

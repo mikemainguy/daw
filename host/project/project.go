@@ -96,6 +96,9 @@ type Effect struct {
 	Type   string             `json:"type"`
 	Bypass bool               `json:"bypass,omitempty"`
 	Params map[string]float64 `json:"params,omitempty"`
+	// State is a hosted plugin's own saved state (base64), captured on save; its
+	// Params (0..1) are applied on top.
+	State string `json:"state,omitempty"`
 }
 
 // Clone deep-copies e.

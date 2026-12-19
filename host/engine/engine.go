@@ -61,18 +61,51 @@ type TrackDesc struct {
 // EffectDesc is one effect on a track. ID is the effect's identity (it keeps its
 // state across changes); Type and Params keys come from EffectTypes. Missing
 // params take their default.
+// A Type of "plugin:<identifier>" is a scanned plugin (SetPlugins): its Params
+// are keyed by the plugin's parameter ids, normalised 0..1, and State is its
+// saved state (EffectStates), restored before the params.
 type EffectDesc struct {
 	ID     int64              `json:"id"`
 	Type   string             `json:"type"`
 	Bypass bool               `json:"bypass,omitempty"`
 	Params map[string]float64 `json:"params,omitempty"`
+	State  string             `json:"state,omitempty"`
+}
+
+// PluginPrefix starts the effect type of a hosted plugin.
+const PluginPrefix = "plugin:"
+
+// ScannedPlugin is what scanning a plugin found (ScanPlugin).
+type ScannedPlugin struct {
+	Identifier   string        `json:"identifier"` // JUCE's identifier string; the effect type is PluginPrefix+Identifier
+	File         string        `json:"file"`       // what ListPlugins lists it as
+	Name         string        `json:"name"`
+	Manufacturer string        `json:"manufacturer"`
+	Format       string        `json:"format"`
+	Version      string        `json:"version"`
+	Category     string        `json:"category"`
+	Inputs       int           `json:"inputs"`
+	Outputs      int           `json:"outputs"`
+	Desc         string        `json:"desc"` // JUCE's description XML, for SetPlugins
+	Params       []PluginParam `json:"params"`
+}
+
+// PluginParam is one of a plugin's automatable parameters; values are 0..1.
+type PluginParam struct {
+	ID      string  `json:"id"`
+	Name    string  `json:"name"`
+	Default float64 `json:"default"`
+	Steps   int     `json:"steps,omitempty"` // >0: a discrete parameter with this many values
+	Label   string  `json:"label,omitempty"`
 }
 
 // EffectType is an effect a track can use, with its parameters.
 type EffectType struct {
-	Type   string        `json:"type"`
-	Name   string        `json:"name"`
-	Params []EffectParam `json:"params"`
+	Type         string        `json:"type"`
+	Name         string        `json:"name"`
+	Kind         string        `json:"kind,omitempty"` // "plugin" for a hosted plugin; "" built in
+	Manufacturer string        `json:"manufacturer,omitempty"`
+	Params       []EffectParam `json:"params"`
 }
 
 // EffectParam is one parameter, in friendly units.
@@ -83,6 +116,18 @@ type EffectParam struct {
 	Max     float64 `json:"max"`
 	Default float64 `json:"default"`
 	Unit    string  `json:"unit"`
+	Steps   int     `json:"steps,omitempty"` // >0: a discrete parameter with this many values
+}
+
+// PluginEffectType is a scanned plugin as an effect type: params 0..1.
+func PluginEffectType(p ScannedPlugin) EffectType {
+	t := EffectType{Type: PluginPrefix + p.Identifier, Name: p.Name, Kind: "plugin", Manufacturer: p.Manufacturer,
+		Params: []EffectParam{}}
+	for _, pp := range p.Params {
+		t.Params = append(t.Params, EffectParam{ID: pp.ID, Name: pp.Name, Min: 0, Max: 1, Default: pp.Default,
+			Unit: pp.Label, Steps: pp.Steps})
+	}
+	return t
 }
 
 // ClipDesc places [OffsetSec, OffsetSec+LengthSec) of Path at StartSec on a track.
@@ -274,6 +319,57 @@ func (e *Engine) EffectTypes() ([]EffectType, error) {
 	return out, err
 }
 
+// ListPlugins lists the installed AU effects' identifiers. No plugin code runs.
+func (e *Engine) ListPlugins() ([]string, error) {
+	var out []string
+	err := e.jsonCall(func(buf *C.char, n C.int32_t) C.int { return C.engine_list_plugins(e.h, buf, n) }, &out)
+	return out, err
+}
+
+// ScanPlugin instantiates one plugin and describes it. It runs the plugin's
+// code: call it only in a child process made for it (daw -scan-plugin), on the
+// main thread, with no Engine.
+func ScanPlugin(format, identifier string) (ScannedPlugin, error) {
+	f, id := C.CString(format), C.CString(identifier)
+	defer C.free(unsafe.Pointer(f))
+	defer C.free(unsafe.Pointer(id))
+	buf := make([]byte, 4<<20)
+	rc := C.engine_scan_plugin(f, id, (*C.char)(unsafe.Pointer(&buf[0])), C.int32_t(len(buf)))
+	text := buf[:max(0, bytes.IndexByte(buf, 0))]
+	var out ScannedPlugin
+	if rc != C.ENGINE_OK {
+		return out, fmt.Errorf("scan %s: %s", identifier, text)
+	}
+	return out, json.Unmarshal(text, &out)
+}
+
+// SetPlugins makes scanned plugins loadable, by their Desc.
+func (e *Engine) SetPlugins(descs []string) error {
+	if descs == nil {
+		descs = []string{}
+	}
+	b, _ := json.Marshal(descs)
+	cs := C.CString(string(b))
+	defer C.free(unsafe.Pointer(cs))
+	return e.err(C.engine_set_plugins(e.h, cs))
+}
+
+// EffectStates returns each loaded plugin effect's current state, by effect id.
+func (e *Engine) EffectStates() (map[int64]string, error) {
+	var raw map[string]string
+	if err := e.jsonCallSize(16<<20, func(buf *C.char, n C.int32_t) C.int { return C.engine_effect_states(e.h, buf, n) }, &raw); err != nil {
+		return nil, err
+	}
+	out := make(map[int64]string, len(raw))
+	for k, v := range raw {
+		var id int64
+		if _, err := fmt.Sscan(k, &id); err == nil {
+			out[id] = v
+		}
+	}
+	return out, nil
+}
+
 func (e *Engine) AddClip(c ClipDesc) error {
 	p := C.CString(c.Path)
 	defer C.free(unsafe.Pointer(p))
@@ -379,7 +475,11 @@ type DeviceSetup struct {
 const NoInput = "none"
 
 func (e *Engine) jsonCall(call func(out *C.char, n C.int32_t) C.int, v any) error {
-	buf := make([]byte, 64<<10)
+	return e.jsonCallSize(64<<10, call, v)
+}
+
+func (e *Engine) jsonCallSize(size int, call func(out *C.char, n C.int32_t) C.int, v any) error {
+	buf := make([]byte, size)
 	if err := e.err(call((*C.char)(unsafe.Pointer(&buf[0])), C.int32_t(len(buf)))); err != nil {
 		return err
 	}

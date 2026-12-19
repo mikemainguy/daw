@@ -70,6 +70,30 @@ typedef struct {
        "min":0,"max":100,"default":30,"unit":"%"}, ..]}, ..]  */
 int engine_effect_types(engine_t*, char* out, int32_t out_len);
 
+/* Hosted AU effects (iss-hm0wkg6). Running a plugin's code can hang or crash, so
+   the host scans each one in a child process and tells the engine what it found.
+
+   engine_list_plugins writes the installed AU effects' identifiers (no plugin
+   code runs): ["AudioUnit:Effects/aufx,rvb2,appl", ..].
+
+   engine_scan_plugin is the child process's whole job: it initialises JUCE on the
+   calling (main) thread, instantiates one plugin and writes
+     {"identifier":..,"file":"AudioUnit:Effects/..","name":..,"manufacturer":..,"format":..,"version":..,
+      "category":..,"inputs":2,"outputs":2,"desc":"<PLUGIN .../>",
+      "params":[{"id":"0","name":"Dry/Wet","default":0.5,"steps":0,"label":"%"}, ..]}
+   or, on ENGINE_ERR, the reason as plain text. Needs no engine_t.
+
+   engine_set_plugins adds scanned plugins: a JSON array of their "desc" strings.
+   A track effect of type "plugin:<identifier>" then loads that plugin; its
+   params are {"<param id>": 0..1}, and "state" (base64) is restored first.
+
+   engine_effect_states writes the plugins' current state for saving:
+     {"<effect id>": "<base64>", ..}  */
+int engine_list_plugins(engine_t*, char* out, int32_t out_len);
+int engine_scan_plugin(const char* format, const char* identifier, char* out, int32_t out_len);
+int engine_set_plugins(engine_t*, const char* json);
+int engine_effect_states(engine_t*, char* out, int32_t out_len);
+
 /* An audio clip: [offset_sec, offset_sec + length_sec) of the source file, placed at start_sec.
    Where clips on a track overlap, only the one with the highest (layer, id) is heard;
    the others play where nothing above covers them. */

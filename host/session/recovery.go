@@ -62,7 +62,7 @@ func (s *Session) flushAutosaveLocked() error {
 	if s.model == s.saved {
 		return project.RemoveAutosave(s.info.Path)
 	}
-	return project.SaveAutosave(s.info.Path, s.model)
+	return project.SaveAutosave(s.info.Path, s.withPluginStates(s.model))
 }
 
 // lastSession is the state file's content.

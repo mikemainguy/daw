@@ -41,11 +41,22 @@ export type Track = {
 };
 
 /** One effect on a track. id 0 in a command: a new effect (the server assigns one). */
-export type Effect = { id: number; type: string; bypass?: boolean; params?: Record<string, number> };
+/** A plugin effect also carries its opaque saved state, which the client passes back unchanged. */
+export type Effect = { id: number; type: string; bypass?: boolean; params?: Record<string, number>; state?: string };
 
 /** From GET /api/effects. */
-export type EffectParam = { id: string; name: string; min: number; max: number; default: number; unit: string };
-export type EffectType = { type: string; name: string; params: EffectParam[] };
+export type EffectParam = {
+  id: string;
+  name: string;
+  min: number;
+  max: number;
+  default: number;
+  unit: string;
+  /** >0: a discrete parameter with this many values */
+  steps?: number;
+};
+/** kind "plugin": a hosted AU effect (type "plugin:…"), params normalised 0..1 */
+export type EffectType = { type: string; name: string; kind?: string; manufacturer?: string; params: EffectParam[] };
 
 export type Project = {
   schemaVersion: number;
@@ -116,6 +127,10 @@ export type Info = {
   recordError?: string;
   /** what was recovered after the daw stopped unexpectedly */
   notice?: string;
+  /** changes when the effect catalogue does (plugins scanned): refetch /api/effects */
+  effectsVersion?: number;
+  /** a plugin scan in progress, e.g. "Scanning plugins 3/24" */
+  pluginScan?: string;
 };
 
 export type Snapshot = { type: "project"; version: number; info: Info; project: Project };

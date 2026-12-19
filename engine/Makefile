@@ -16,7 +16,7 @@ TE_MODULES   := tracktion_graph tracktion_engine tracktion_core
 DEFS := -DJUCE_GLOBAL_MODULE_SETTINGS_INCLUDED=1 \
         $(foreach m,$(JUCE_MODULES) $(TE_MODULES),-DJUCE_MODULE_AVAILABLE_$(m)=1) \
         -DJUCE_STANDALONE_APPLICATION=0 \
-        -DJUCE_PLUGINHOST_AU=0 -DJUCE_PLUGINHOST_VST3=0 \
+        -DJUCE_PLUGINHOST_AU=1 -DJUCE_PLUGINHOST_VST3=0 \
         -DJUCE_WEB_BROWSER=0 -DJUCE_USE_CURL=0 \
         -DJUCE_STRICT_REFCOUNTEDPOINTER=1 -DJUCE_MODAL_LOOPS_PERMITTED=0 \
         -DJUCE_SILENCE_XCODE_15_LINKER_WARNING=1 \
@@ -60,7 +60,7 @@ $(call obj,$(1)): $(1) | $(BUILD)
 endef
 $(foreach s,$(JUCE_SRCS) $(TE_SRCS),$(eval $(call compile_rule,$(s))))
 
-$(BUILD)/engine_c_api.o: src/engine_c_api.cpp include/engine_c_api.h src/coreaudio_inputs.h src/effects.h | $(BUILD)
+$(BUILD)/engine_c_api.o: src/engine_c_api.cpp include/engine_c_api.h src/coreaudio_inputs.h src/effects.h src/plugins.h | $(BUILD)
 	@echo "  CXX $(notdir $<)"
 	@clang++ $(CXXFLAGS) -Wall -Wextra -x objective-c++ -c $< -o $@
 

@@ -54,6 +54,8 @@ type Engine interface {
 	Record() (startSec float64, err error)
 	PollRecording() (engine.RecordState, error)
 	EffectTypes() ([]engine.EffectType, error)
+	SetPlugins(descs []string) error
+	EffectStates() (map[int64]string, error)
 }
 
 // Info is the session-level state clients show besides the project itself.
@@ -75,6 +77,11 @@ type Info struct {
 	Recording bool `json:"recording"`
 	// RecordError says why the last pass went wrong; cleared by the next one.
 	RecordError string `json:"recordError,omitempty"`
+	// EffectsVersion changes when the effect catalogue does (plugins scanned):
+	// clients refetch /api/effects.
+	EffectsVersion int `json:"effectsVersion"`
+	// PluginScan reports a plugin scan in progress, e.g. "Scanning plugins 3/24".
+	PluginScan string `json:"pluginScan,omitempty"`
 	// Notice reports what was recovered after the daw stopped unexpectedly
 	// (iss-4htgmd9); cleared when another project opens.
 	Notice string `json:"notice,omitempty"`
@@ -114,8 +121,10 @@ type Session struct {
 	audioHook func(*project.Audio)
 	// inputsHook gets the audio input devices the tracks name; inputDevs is the last list sent.
 	inputsHook func([]string)
-	// effectTypes is the engine's effect catalogue (fixed for the process).
-	effectTypes []engine.EffectType
+	// effectTypes is the effect catalogue: the engine's built-ins (builtinTypes)
+	// and the scanned plugins (SetPlugins).
+	effectTypes  []engine.EffectType
+	builtinTypes []engine.EffectType
 	// Crash safety (recovery.go).
 	autoTimer  *time.Timer                     // a pending autosave
 	statePath  string                          // remembers the open bundle across restarts
@@ -147,7 +156,7 @@ func New(eng Engine) (*Session, error) {
 	if err != nil {
 		return nil, fmt.Errorf("effect types: %w", err)
 	}
-	s.effectTypes = fx
+	s.effectTypes, s.builtinTypes = fx, fx
 	s.info.Looping = true
 	s.info.Armed = []int64{}
 	if err := s.newProject("Untitled"); err != nil {
@@ -486,7 +495,7 @@ func (s *Session) save() error {
 	if s.info.Untitled {
 		return errors.New("project has never been saved: use saveProjectAs")
 	}
-	if err := project.Save(s.info.Path, s.model); err != nil {
+	if err := project.Save(s.info.Path, s.withPluginStates(s.model)); err != nil {
 		return err
 	}
 	s.saved = s.model
@@ -521,7 +530,7 @@ func (s *Session) saveAs(dest string) error {
 			}
 		}
 	}
-	if err := project.Save(dest, s.model); err != nil {
+	if err := project.Save(dest, s.withPluginStates(s.model)); err != nil {
 		return err
 	}
 	s.saved = s.model
@@ -598,13 +607,13 @@ func (s *Session) syncLoop(length float64) {
 }
 
 // editDesc describes a whole project for BuildEdit.
-func editDesc(p *project.Project, dir string) engine.EditDesc {
+func (s *Session) editDesc(p *project.Project, dir string) engine.EditDesc {
 	d := engine.EditDesc{
 		TempoBPM: p.TempoBPM, TimeSigNum: p.TimeSig.Num, TimeSigDen: p.TimeSig.Den,
 		MasterGainDB: float32(p.Master.GainDB),
 	}
 	for _, t := range p.Tracks {
-		d.Tracks = append(d.Tracks, trackDesc(&t))
+		d.Tracks = append(d.Tracks, s.trackDesc(&t))
 		for _, c := range t.Clips {
 			d.Clips = append(d.Clips, clipDesc(&c, t.ID, dir))
 		}
@@ -615,7 +624,7 @@ func editDesc(p *project.Project, dir string) engine.EditDesc {
 // buildEdit replaces the engine's Edit with p, then gives its tracks their
 // inputs and arm state (a new Edit starts with none).
 func (s *Session) buildEdit(p *project.Project, dir string) error {
-	if err := s.eng.BuildEdit(editDesc(p, dir)); err != nil {
+	if err := s.eng.BuildEdit(s.editDesc(p, dir)); err != nil {
 		return err
 	}
 	return s.applyInputs(p)
@@ -742,12 +751,95 @@ func inputDesc(in *project.Input, builtInOutput bool) engine.InputDesc {
 	return d
 }
 
-func trackDesc(t *project.Track) engine.TrackDesc {
+// trackDesc describes a track's mixer and effects for the engine. An effect
+// whose plugin is not (or no longer) scanned is left out: the project keeps it
+// and the track plays without it.
+func (s *Session) trackDesc(t *project.Track) engine.TrackDesc {
 	d := engine.TrackDesc{ID: t.ID, GainDB: float32(t.GainDB), Pan: float32(t.Pan), Mute: t.Mute, Solo: t.Solo}
 	for _, e := range t.Effects {
-		d.Effects = append(d.Effects, engine.EffectDesc{ID: e.ID, Type: e.Type, Bypass: e.Bypass, Params: e.Params})
+		if s.effectType(e.Type) == nil {
+			continue
+		}
+		d.Effects = append(d.Effects, engine.EffectDesc{ID: e.ID, Type: e.Type, Bypass: e.Bypass, Params: e.Params, State: e.State})
 	}
 	return d
+}
+
+func (s *Session) effectType(typ string) *engine.EffectType {
+	if i := slices.IndexFunc(s.effectTypes, func(t engine.EffectType) bool { return t.Type == typ }); i >= 0 {
+		return &s.effectTypes[i]
+	}
+	return nil
+}
+
+// SetPlugins adds scanned plugins to the effect catalogue (and the engine), and
+// loads effects that were waiting for them.
+func (s *Session) SetPlugins(list []engine.ScannedPlugin) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	descs := make([]string, 0, len(list))
+	types := slices.Clone(s.builtinTypes)
+	for _, p := range list {
+		descs = append(descs, p.Desc)
+		types = append(types, engine.PluginEffectType(p))
+	}
+	if err := s.eng.SetPlugins(descs); err != nil {
+		return err
+	}
+	before := s.effectTypes
+	s.effectTypes = types
+	s.info.EffectsVersion++
+	// Tracks whose plugin effects just became loadable get them now.
+	var errs []error
+	for i := range s.model.Tracks {
+		t := &s.model.Tracks[i]
+		for _, e := range t.Effects {
+			if !slices.ContainsFunc(before, func(ty engine.EffectType) bool { return ty.Type == e.Type }) && s.effectType(e.Type) != nil {
+				errs = append(errs, s.eng.SetTrack(s.trackDesc(t)))
+				break
+			}
+		}
+	}
+	s.publishInfo()
+	return errors.Join(errs...)
+}
+
+// SetPluginScan shows a plugin scan's progress ("" when none is running).
+func (s *Session) SetPluginScan(status string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.info.PluginScan != status {
+		s.info.PluginScan = status
+		s.publishInfo()
+	}
+}
+
+// withPluginStates is p with its plugin effects' current state, for saving; p
+// itself if there are none. The model in memory keeps the state it loaded with.
+func (s *Session) withPluginStates(p *project.Project) *project.Project {
+	has := false
+	for _, t := range p.Tracks {
+		for _, e := range t.Effects {
+			has = has || strings.HasPrefix(e.Type, engine.PluginPrefix)
+		}
+	}
+	if !has {
+		return p
+	}
+	states, err := s.eng.EffectStates()
+	if err != nil {
+		log.Printf("plugin state: %v (saving the state they loaded with)", err)
+		return p
+	}
+	q := p.Clone()
+	for i := range q.Tracks {
+		for j := range q.Tracks[i].Effects {
+			if st, ok := states[q.Tracks[i].Effects[j].ID]; ok {
+				q.Tracks[i].Effects[j].State = st
+			}
+		}
+	}
+	return q
 }
 
 // EffectTypes is the effect catalogue tracks can use.
