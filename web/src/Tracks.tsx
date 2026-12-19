@@ -185,7 +185,7 @@ export function Tracks({ project }: { project: Project }) {
                     title="Show every take on this track and choose which one plays"
                     onClick={() => toggleTakes(t.id)}
                   >
-                    Takes {t.clips.length}
+                    Takes {t.clips.filter((c) => !c.take).length}
                   </button>
                 )}
                 <button
@@ -259,23 +259,14 @@ export function Tracks({ project }: { project: Project }) {
             </div>
             {takesOpen.has(t.id) &&
               hasCovered(t.clips) &&
-              takes(t.clips).map(({ clip, heard }) => (
-                <div
+              takes(t.clips).map(({ clip, heard, spans }) => (
+                <TakeLane
                   key={clip.id}
-                  className={`takelane ${heard}`}
-                  title={
-                    heard === "heard"
-                      ? `${clip.name} plays`
-                      : `Click to play ${clip.name} here (the others stay underneath)`
-                  }
-                  onMouseDown={(e) => {
-                    e.stopPropagation();
-                    if (heard !== "heard")
-                      session.send({ type: "chooseTake", clipId: clip.id });
-                  }}
-                >
-                  <ClipView clip={clip} span={span} />
-                </div>
+                  clip={clip}
+                  heard={heard}
+                  spans={spans}
+                  span={span}
+                />
               ))}
           </div>
         ))}
@@ -290,10 +281,8 @@ export function Tracks({ project }: { project: Project }) {
 
 /** Clips bottom to top, so the one that is heard is drawn over the others. */
 // Take lanes (iss-33x376w): where clips overlap only the top one is heard, but
-// the others are kept; these rows show each and let the user choose.
-const above = (a: Clip, b: Clip) =>
-  (a.layer ?? 0) > (b.layer ?? 0) ||
-  ((a.layer ?? 0) === (b.layer ?? 0) && a.id > b.id);
+// the others are kept; these rows show each and let the user choose all or
+// sections of one (comping).
 const overlaps = (a: Clip, b: Clip) =>
   a.start < b.start + b.length && b.start < a.start + a.length;
 const hasCovered = (clips: Clip[]) =>
@@ -304,36 +293,138 @@ const HEARD: Record<Heard, string> = {
   partly: "partly heard",
   hidden: "hidden",
 };
-/** Each clip, newest first, with how much of it is heard (not covered by one above). */
-const takes = (clips: Clip[]) =>
-  clips
+/** The heard parts of a track: who is on top where (as the engine stacks
+ *  them), with sections credited to their take. */
+const heardParts = (clips: Clip[]) => {
+  const order = clips
     .slice()
+    .sort((a, b) => (b.layer ?? 0) - (a.layer ?? 0) || b.id - a.id);
+  let covered: [number, number][] = [];
+  const parts: { take: number; start: number; end: number }[] = [];
+  for (const c of order) {
+    const end = c.start + c.length;
+    let cur = c.start;
+    for (const [s, e] of covered) {
+      if (e <= cur) continue;
+      if (s >= end) break;
+      if (s > cur) parts.push({ take: c.take ?? c.id, start: cur, end: s });
+      cur = Math.max(cur, e);
+    }
+    if (cur < end) parts.push({ take: c.take ?? c.id, start: cur, end });
+    covered = [...covered, [c.start, end] as [number, number]]
+      .sort((a, b) => a[0] - b[0])
+      .reduce<[number, number][]>((m, r) => {
+        const last = m[m.length - 1];
+        if (last && r[0] <= last[1]) last[1] = Math.max(last[1], r[1]);
+        else m.push([...r]);
+        return m;
+      }, []);
+  }
+  return parts;
+};
+
+/** Each take (not its sections), newest first, with the parts of it that are
+ *  heard and whether that is all, some or none of it. */
+const takes = (clips: Clip[]) => {
+  const parts = heardParts(clips);
+  return clips
+    .filter((c) => !c.take)
     .sort((a, b) => b.id - a.id)
     .map((clip) => {
-      // Sum the covered length: merge the spans of the clips above it.
-      const spans = clips
-        .filter((o) => o !== clip && above(o, clip) && overlaps(o, clip))
-        .map((o) => [
-          Math.max(o.start, clip.start),
-          Math.min(o.start + o.length, clip.start + clip.length),
-        ])
-        .sort((a, b) => a[0] - b[0]);
-      let covered = 0,
-        end = -Infinity;
-      for (const [s, e] of spans) {
-        if (e > end) {
-          covered += e - Math.max(s, end);
-          end = e;
-        }
-      }
+      const spans = parts
+        .filter((p) => p.take === clip.id)
+        .sort((a, b) => a.start - b.start)
+        .reduce<[number, number][]>((m, p) => {
+          const last = m[m.length - 1];
+          if (last && Math.abs(last[1] - p.start) < 1e-6) last[1] = p.end;
+          else m.push([p.start, p.end]);
+          return m;
+        }, []);
+      const total = spans.reduce((n, [s, e]) => n + e - s, 0);
       const heard: Heard =
-        covered <= 1e-6
+        total >= clip.length - 1e-6
           ? "heard"
-          : covered >= clip.length - 1e-6
+          : total <= 1e-6
             ? "hidden"
             : "partly";
-      return { clip, heard };
+      return { clip, heard, spans };
     });
+};
+
+/** One take's row: its waveform, the parts of it that play (highlighted), and
+ *  comping: drag across it to play that section of this take, click to play all
+ *  of it. */
+function TakeLane({
+  clip,
+  heard,
+  spans,
+  span,
+}: {
+  clip: Clip;
+  heard: Heard;
+  spans: [number, number][];
+  span: number;
+}) {
+  const [sel, setSel] = useState<[number, number] | null>(null);
+  const pct = (sec: number) => `${(sec / span) * 100}%`;
+  const down = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    e.preventDefault();
+    const r = e.currentTarget.getBoundingClientRect();
+    const at = (x: number) =>
+      Math.min(
+        clip.start + clip.length,
+        Math.max(clip.start, ((x - r.left) / r.width) * span),
+      );
+    const x0 = e.clientX;
+    const s0 = at(x0);
+    const move = (ev: MouseEvent) => {
+      if (Math.abs(ev.clientX - x0) >= 4)
+        setSel([Math.min(s0, at(ev.clientX)), Math.max(s0, at(ev.clientX))]);
+    };
+    const up = (ev: MouseEvent) => {
+      window.removeEventListener("mousemove", move);
+      window.removeEventListener("mouseup", up);
+      setSel(null);
+      if (Math.abs(ev.clientX - x0) < 4) {
+        if (heard !== "heard")
+          session.send({ type: "chooseTake", clipId: clip.id });
+        return;
+      }
+      const [from, to] = [
+        Math.min(s0, at(ev.clientX)),
+        Math.max(s0, at(ev.clientX)),
+      ];
+      if (to - from >= 0.01)
+        session.send({ type: "chooseTake", clipId: clip.id, from, to });
+    };
+    window.addEventListener("mousemove", move);
+    window.addEventListener("mouseup", up);
+  };
+  return (
+    <div
+      className={`takelane ${heard}`}
+      title={`Drag across ${clip.name} to play that section of it; click to play all of it (the other takes stay underneath)`}
+      onMouseDown={down}
+    >
+      <ClipView clip={clip} span={span} />
+      {spans.map(([s, e]) => (
+        <div
+          key={s}
+          className="heardspan"
+          style={{ left: pct(s), width: pct(e - s) }}
+        />
+      ))}
+      {sel && (
+        <div
+          className="compsel"
+          style={{ left: pct(sel[0]), width: pct(sel[1] - sel[0]) }}
+        />
+      )}
+    </div>
+  );
+}
 
 const stacked = (clips: Clip[]) =>
   clips.slice().sort((a, b) => (a.layer ?? 0) - (b.layer ?? 0) || a.id - b.id);

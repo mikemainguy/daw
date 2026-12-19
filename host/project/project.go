@@ -175,6 +175,10 @@ type Clip struct {
 	// highest (Layer, ID) is heard. New clips get their own ID, so the newest is
 	// on top; moving a clip raises it above the others.
 	Layer int64 `json:"layer,omitempty"`
+	// Take marks a comped section: this clip plays part of take clip Take (same
+	// source, on the same track), chosen over the takes above it. Take lanes list
+	// takes only and show their sections inside them; deleting a take deletes them.
+	Take int64 `json:"take,omitempty"`
 }
 
 // New returns an empty project with defaults.

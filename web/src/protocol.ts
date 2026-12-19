@@ -12,6 +12,8 @@ export type Clip = {
   gainDb: number;
   /** stacking where clips overlap: the highest (layer, id) is heard */
   layer?: number;
+  /** a comped section: this clip plays part of take clip `take` (take lanes list takes only) */
+  take?: number;
 };
 
 /** What a track records from: a channel (or stereo pair) of the open audio input, or a MIDI input. */
@@ -230,8 +232,8 @@ export type Command =
   | ({ type: "setTrackEffects"; trackId: number; effects: Effect[] } & Gesture)
   /** opens a plugin effect's own window on the daw's Mac */
   | { type: "openEffectWindow"; effectId: number }
-  /** take lanes: this clip becomes the one heard where clips overlap (undoable) */
-  | { type: "chooseTake"; clipId: number }
+  /** take lanes and comping: this take is heard from..to (default all of it) where clips overlap (undoable) */
+  | { type: "chooseTake"; clipId: number; from?: number; to?: number }
   /** the device's own input gain for the track's channels (not undoable, not saved) */
   | { type: "setInputGain"; trackId: number; inputGain: number }
   | ({

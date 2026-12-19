@@ -306,6 +306,7 @@ struct engine : private juce::Timer, private te::TransportControl::Listener
     struct Segment
     {
         double start = 0, offset = 0, length = 0;
+        double fadeIn = 0, fadeOut = 0;   // crossfades where the heard clip changes
         te::EditItemID item;
     };
 
@@ -933,6 +934,12 @@ struct engine : private juce::Timer, private te::TransportControl::Listener
     // on top, the old clip stays underneath). Go sets layers. Tracktion would mix
     // overlapping clips, so each Go clip plays as one Tracktion clip per visible part.
     static constexpr double minSegment = 1.0e-4;   // shorter visible slivers are dropped
+    // Where one clip's heard part ends exactly where another's begins (a take cut
+    // by one above it, a comped section), the two overlap by up to this much and
+    // crossfade, so the cut does not click (iss-brwckm1). Each side extends only
+    // within its own clip; a clip's own start or end with nothing under it stays a
+    // hard edge.
+    static constexpr double crossfade = 0.004;
 
     static void removeSegments (te::Edit& ed, std::vector<Segment>& segs)
     {
@@ -954,6 +961,7 @@ struct engine : private juce::Timer, private te::TransportControl::Listener
 
         std::sort (order.begin(), order.end(), [] (auto& a, auto& b) { return a.first > b.first; });
         std::vector<std::pair<double, double>> covered;   // sorted, disjoint
+        std::map<int64_t, std::vector<Segment>> wanted;
 
         for (auto& [key, id] : order)
         {
@@ -998,8 +1006,49 @@ struct engine : private juce::Timer, private te::TransportControl::Listener
             }
 
             covered = std::move (merged);
-            applySegments (t, m, want, cs.segments[id]);
+            wanted[id] = std::move (want);
         }
+
+        // Crossfade at every cut: a heard part that ends where another begins.
+        struct Piece { int64_t id; size_t i; double start, end; };
+        std::vector<Piece> pieces;
+
+        for (auto& [id, ws] : wanted)
+            for (size_t i = 0; i < ws.size(); ++i)
+                pieces.push_back ({ id, i, ws[i].start, ws[i].start + ws[i].length });
+
+        std::sort (pieces.begin(), pieces.end(), [] (auto& a, auto& b) { return a.start < b.start; });
+
+        for (size_t k = 1; k < pieces.size(); ++k)
+        {
+            auto& a = pieces[k - 1];
+            auto& b = pieces[k];
+
+            if (a.id == b.id || std::abs (a.end - b.start) > 1.0e-9)
+                continue;
+
+            const auto& ma = cs.models.at (a.id);
+            const auto& mb = cs.models.at (b.id);
+            // Half the overlap at most from each side, and never past the
+            // neighbouring part (both are at least minSegment long).
+            const double ha = std::clamp (std::min (ma.start + ma.length - a.end, b.end - b.start), 0.0, crossfade / 2);
+            const double hb = std::clamp (std::min (b.start - mb.start, a.end - a.start), 0.0, crossfade / 2);
+
+            if (ha + hb <= 0)
+                continue;
+
+            auto& sa = wanted[a.id][a.i];
+            auto& sb = wanted[b.id][b.i];
+            sa.length += ha;
+            sa.fadeOut = ha + hb;
+            sb.start -= hb;
+            sb.offset -= hb;
+            sb.length += hb;
+            sb.fadeIn = ha + hb;
+        }
+
+        for (auto& [key, id] : order)
+            applySegments (t, cs.models.at (id), wanted[id], cs.segments[id]);
     }
 
     void applySegments (te::AudioTrack& t, const ClipModel& m, std::vector<Segment>& want, std::vector<Segment>& have)
@@ -1013,7 +1062,8 @@ struct engine : private juce::Timer, private te::TransportControl::Listener
             auto* c = te::findClipForID (ed, have[i].item);
             same = c != nullptr && c->getTrack() == &t
                 && near (want[i].start, have[i].start) && near (want[i].offset, have[i].offset)
-                && near (want[i].length, have[i].length);
+                && near (want[i].length, have[i].length)
+                && near (want[i].fadeIn, have[i].fadeIn) && near (want[i].fadeOut, have[i].fadeOut);
         }
 
         if (same)
@@ -1036,6 +1086,14 @@ struct engine : private juce::Timer, private te::TransportControl::Listener
                 throw std::runtime_error ("could not insert clip from " + m.file.getFullPathName().toStdString());
 
             c->setGainDB (m.gainDb);
+            if (w.fadeIn > 0 || w.fadeOut > 0)
+            {
+                // Equal-power-ish curves: two different takes keep their level through the cut.
+                c->setFadeInType (te::AudioFadeCurve::convex);
+                c->setFadeOutType (te::AudioFadeCurve::convex);
+                c->setFadeIn (td (w.fadeIn));
+                c->setFadeOut (td (w.fadeOut));
+            }
             w.item = c->itemID;
         }
 

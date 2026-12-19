@@ -165,11 +165,11 @@ button.link { background: none; border: none; padding: 0; color: var(--muted); t
 .takestate { color: var(--muted, #8089a8); flex: none; }
 .takehead.heard .takestate { color: #9ece6a; }
 .takehead .x { width: 18px; height: 18px; padding: 0; }
-.takelane { position: relative; cursor: pointer; }
-.takelane.heard { cursor: default; }
-.takelane.hidden .clip { opacity: 0.45; }
-.takelane.partly .clip { opacity: 0.75; }
-.takelane:hover:not(.heard) { background: #1c2030; }
+.takelane { position: relative; cursor: col-resize; user-select: none; }
+.takelane .clip { opacity: 0.5; }
+.takelane:hover { background: #1c2030; }
+.heardspan { position: absolute; top: 3px; bottom: 3px; border: 1px solid #9ece6a; background: rgba(158, 206, 106, 0.18); border-radius: 3px; pointer-events: none; box-sizing: border-box; }
+.compsel { position: absolute; top: 0; bottom: 0; background: rgba(122, 162, 247, 0.3); border-left: 1px solid #7aa2f7; border-right: 1px solid #7aa2f7; pointer-events: none; }
 .takesbtn { font-size: 11px; height: 20px; padding: 0 6px; white-space: nowrap; flex: none; }
 .takename .when { color: var(--muted, #8089a8); margin-left: 6px; }
 .takesbtn.open { background: #3d59a1; }

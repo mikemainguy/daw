@@ -1411,3 +1411,129 @@ func TestInputMetersAndGain(t *testing.T) {
 		t.Fatal("a track with no input took a gain")
 	}
 }
+
+// readWavCh0 returns the first channel of a PCM (16/24/32-bit int or 32-bit float)
+// WAV as floats, with its sample rate.
+func readWavCh0(t *testing.T, path string) ([]float64, float64) {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	must(t, err)
+	le := binary.LittleEndian
+	var format, nch, bits int
+	var sr float64
+	for at := 12; at+8 <= len(b); {
+		id, size := string(b[at:at+4]), int(le.Uint32(b[at+4:]))
+		body := b[at+8 : min(len(b), at+8+size)]
+		switch id {
+		case "fmt ":
+			format, nch, sr, bits = int(le.Uint16(body)), int(le.Uint16(body[2:])), float64(le.Uint32(body[4:])), int(le.Uint16(body[14:]))
+			if format == 0xFFFE {
+				format = int(le.Uint16(body[24:]))
+			}
+		case "data":
+			bps := bits / 8
+			var out []float64
+			for i := 0; i+nch*bps <= len(body); i += nch * bps {
+				s := body[i:]
+				switch {
+				case format == 3 && bits == 32:
+					out = append(out, float64(math.Float32frombits(le.Uint32(s))))
+				case bits == 16:
+					out = append(out, float64(int16(le.Uint16(s)))/32768)
+				case bits == 24:
+					out = append(out, float64(int32(uint32(s[0])<<8|uint32(s[1])<<16|uint32(s[2])<<24))/(1<<31))
+				case bits == 32:
+					out = append(out, float64(int32(le.Uint32(s)))/(1<<31))
+				default:
+					t.Fatalf("%s: format %d, %d bits", path, format, bits)
+				}
+			}
+			return out, sr
+		}
+		at += 8 + size + size%2
+	}
+	t.Fatalf("%s: no data", path)
+	return nil, 0
+}
+
+// Acceptance (iss-brwckm1, comping): a comped section of one take inside another
+// is heard where it was chosen, and both cuts crossfade instead of jumping. The
+// master is looped through BlackHole and recorded. The cuts fall where a hard
+// switch between the two tones would jump by about 0.76.
+func TestCompCrossfade(t *testing.T) {
+	before, err := eng.CurrentDevice()
+	must(t, err)
+	ins, err := eng.Inputs()
+	must(t, err)
+	var loop AudioInput
+	for _, a := range ins.Audio {
+		if strings.HasPrefix(a.Device, "BlackHole") && loop.Device == "" {
+			loop = a
+		}
+	}
+	if loop.Device == "" || before.Type != "CoreAudio" {
+		t.Skip("needs BlackHole")
+	}
+	defer func() {
+		must(t, eng.OpenDevice(DeviceSetup{Type: before.Type, Input: before.Input, Output: before.Output, BufferSize: 128}))
+	}()
+	must(t, eng.OpenDevice(DeviceSetup{Type: "CoreAudio", Input: loop.Device, Output: loop.Device, BufferSize: 128}))
+
+	a := writeTone(t, "a.wav", 4, 440, 0.4)
+	b := writeTone(t, "b.wav", 4, 660, 0.4)
+	must(t, eng.BuildEdit(EditDesc{TempoBPM: 120, TimeSigNum: 4, TimeSigDen: 4, MasterGainDB: 0,
+		Tracks: []TrackDesc{{ID: 1}, {ID: 2}},
+		Clips: []ClipDesc{
+			{ID: 10, TrackID: 1, Path: a, LengthSec: 4},
+			{ID: 11, TrackID: 1, Path: b, LengthSec: 4},                                           // take 2 on top
+			{ID: 12, TrackID: 1, Path: a, StartSec: 1.53, OffsetSec: 1.53, LengthSec: 1, Layer: 100}, // take 1 comped in
+		}}))
+	must(t, eng.SetTrackInput(2, InputDesc{Kind: InputAudio, Device: loop.Device, FirstChannel: 0, NumChannels: 1, Monitor: MonitorOff}))
+	waitInput(t, 2, "ready", 3*time.Second)
+	must(t, eng.SetTrackArmed(2, true))
+	must(t, eng.SetRecordFolder(t.TempDir()))
+	must(t, eng.SetPosition(0))
+	time.Sleep(300 * time.Millisecond)
+	startPass(t)
+	time.Sleep(3500 * time.Millisecond)
+	must(t, eng.Stop())
+	takes := collectTakes(t)
+	if len(takes) != 1 {
+		t.Fatalf("got %d takes", len(takes))
+	}
+	x, sr := readWavCh0(t, takes[0].Path)
+	at := func(sec float64) int { return max(0, min(len(x), int((sec-takes[0].Start)*sr))) }
+
+	// Which tone is heard: zero crossings per second over a window.
+	hz := func(from, to float64) float64 {
+		n := 0
+		for i := at(from) + 1; i < at(to); i++ {
+			if (x[i-1] < 0) != (x[i] < 0) {
+				n++
+			}
+		}
+		return float64(n) / 2 / (to - from)
+	}
+	for _, w := range []struct {
+		from, to, want float64
+	}{{0.6, 1.4, 660}, {1.7, 2.4, 440}, {2.7, 3.3, 660}} {
+		got := hz(w.from, w.to)
+		t.Logf("%.1f-%.1f s: %.0f Hz", w.from, w.to, got)
+		if math.Abs(got-w.want) > 20 {
+			t.Fatalf("%.1f-%.1f s: heard %.0f Hz, want %.0f", w.from, w.to, got, w.want)
+		}
+	}
+	// No jump bigger than a steady 660 Hz tone makes (0.4*2π*660/sr, about 0.04),
+	// around either cut.
+	limit := 0.4 * 2 * math.Pi * 660 / sr * 1.6
+	for _, cut := range []float64{1.53, 2.53} {
+		worst := 0.0
+		for i := at(cut-0.1) + 1; i < at(cut+0.1); i++ {
+			worst = max(worst, math.Abs(x[i]-x[i-1]))
+		}
+		t.Logf("cut at %.2f s: largest step %.4f (limit %.4f)", cut, worst, limit)
+		if worst > limit {
+			t.Errorf("the cut at %.2f s clicks: step %.3f", cut, worst)
+		}
+	}
+}

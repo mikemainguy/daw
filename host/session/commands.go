@@ -27,6 +27,9 @@ type Command struct {
 	Index   *int    `json:"index,omitempty"`
 	TrackID int64   `json:"trackId,omitempty"`
 	ClipID  int64   `json:"clipId,omitempty"`
+	// From and To (seconds on the timeline) pick a section (chooseTake).
+	From *float64 `json:"from,omitempty"`
+	To   *float64 `json:"to,omitempty"`
 	// EffectID names an effect (openEffectWindow).
 	EffectID int64 `json:"effectId,omitempty"`
 	// InputGain is the device's own input gain, 0..1 (setInputGain).
@@ -208,15 +211,31 @@ var edits = map[string]editFunc{
 		}
 		return Result{}, nil
 	},
-	// chooseTake {clipId}: the clip becomes the one heard where it overlaps others
-	// on its track (take lanes, iss-33x376w). Nothing is lost: the others stay
-	// underneath. Already on top: no change, no undo step.
+	// chooseTake {clipId, from?, to?}: the take is heard from..to (default: all
+	// of it) where it overlaps others on its track (take lanes iss-33x376w,
+	// comping). Nothing is lost: the others stay underneath. Already heard there:
+	// no change, no undo step.
 	"chooseTake": func(_ *Session, p *project.Project, c Command) (Result, error) {
 		cl, t := p.Clip(c.ClipID)
 		if cl == nil {
 			return Result{}, fmt.Errorf("no clip %d", c.ClipID)
 		}
-		raise(p, t, cl)
+		if cl.Take != 0 { // a section: choose for its take
+			if cl, t = p.Clip(cl.Take); cl == nil {
+				return Result{}, fmt.Errorf("no take %d", c.ClipID)
+			}
+		}
+		from, to := cl.Start, cl.Start+cl.Length
+		if c.From != nil {
+			from = max(from, *c.From)
+		}
+		if c.To != nil {
+			to = min(to, *c.To)
+		}
+		if math.IsNaN(from) || math.IsNaN(to) || to-from < minSection {
+			return Result{}, fmt.Errorf("chooseTake: the section must be at least %g s inside the take", minSection)
+		}
+		chooseTake(p, t, cl, from, to)
 		return Result{}, nil
 	},
 	// removeClip {clipId}
@@ -226,6 +245,8 @@ var edits = map[string]editFunc{
 			return Result{}, fmt.Errorf("no clip %d", c.ClipID)
 		}
 		removeClip(t, c.ClipID)
+		// A take's comped sections go with it.
+		t.Clips = slices.DeleteFunc(t.Clips, func(o project.Clip) bool { return o.Take == c.ClipID })
 		return Result{}, nil
 	},
 	// setTempo {bpm?, num?, den?}
@@ -304,6 +325,102 @@ func set[T any](dst *T, v *T) {
 	if v != nil {
 		*dst = *v
 	}
+}
+
+// minSection is the shortest section chooseTake picks (shorter drags are clicks).
+const minSection = 0.01
+
+// chooseTake makes take heard from..to on t. Sections of any take in that range
+// are trimmed away; then, unless take is already heard there, it is raised
+// (the whole take) or a section of it is added on top, joined to its own
+// neighbouring sections.
+func chooseTake(p *project.Project, t *project.Track, take *project.Clip, from, to float64) {
+	takeID, whole := take.ID, from <= take.Start+1e-9 && to >= take.Start+take.Length-1e-9
+	tk := *take
+	if heardThroughout(t, takeID, from, to) {
+		return
+	}
+	var kept []project.Clip
+	for _, o := range t.Clips {
+		end := o.Start + o.Length
+		if o.Take == 0 || end <= from || o.Start >= to {
+			kept = append(kept, o)
+			continue
+		}
+		if o.Start < from { // the part before
+			l := o
+			l.Length = from - o.Start
+			kept = append(kept, l)
+		}
+		if end > to { // the part after (a new clip if the part before kept the ID)
+			r := o
+			if o.Start < from {
+				r.ID = p.NewID()
+			}
+			r.Offset += to - o.Start
+			r.Start, r.Length = to, end-to
+			kept = append(kept, r)
+		}
+	}
+	t.Clips = kept
+	if heardThroughout(t, takeID, from, to) { // it was only under sections
+		return
+	}
+	if whole {
+		for i := range t.Clips {
+			if t.Clips[i].ID == takeID {
+				raise(p, t, &t.Clips[i])
+			}
+		}
+		return
+	}
+	// Join with this take's sections that end at from or start at to.
+	for i := 0; i < len(t.Clips); i++ {
+		o := t.Clips[i]
+		if o.Take != takeID {
+			continue
+		}
+		if math.Abs(o.Start+o.Length-from) < 1e-9 || math.Abs(o.Start-to) < 1e-9 {
+			from, to = min(from, o.Start), max(to, o.Start+o.Length)
+			t.Clips = append(t.Clips[:i], t.Clips[i+1:]...)
+			i--
+		}
+	}
+	id := p.NewID()
+	t.Clips = append(t.Clips, project.Clip{
+		ID: id, Name: tk.Name, Source: tk.Source, Start: from, Offset: tk.Offset + (from - tk.Start),
+		Length: to - from, GainDB: tk.GainDB, Layer: id, Take: takeID,
+	})
+}
+
+// heardThroughout reports whether take (itself or its sections) is the top clip
+// everywhere in from..to.
+func heardThroughout(t *project.Track, take int64, from, to float64) bool {
+	above := func(a, b project.Clip) bool { return a.Layer > b.Layer || a.Layer == b.Layer && a.ID > b.ID }
+	// Walk the range: at each point the top clip covering it must be the take's.
+	for cur := from; cur < to-1e-9; {
+		var top *project.Clip
+		for i := range t.Clips {
+			o := t.Clips[i]
+			if o.Start <= cur+1e-9 && o.Start+o.Length > cur+1e-9 && (top == nil || above(o, *top)) {
+				top = &t.Clips[i]
+			}
+		}
+		if top == nil || top.ID != take && top.Take != take {
+			return false
+		}
+		// Next point where the top could change: the nearest clip edge after cur.
+		next := to
+		for _, o := range t.Clips {
+			for _, e := range []float64{o.Start, o.Start + o.Length} {
+				if e > cur+1e-9 && e < next {
+					next = e
+				}
+			}
+		}
+		cur = next
+	}
+	return true
 }
 
 func removeClip(t *project.Track, id int64) {
