@@ -1,0 +1,240 @@
+// Package project is the canonical project model (decision on que-4tx1vpn): Go
+// owns it, saves it as a JSON/directory bundle, and the engine's Edit is a
+// projection of it. Pure Go, no engine dependency, so it is fully unit-testable.
+//
+// Times are in seconds on the timeline. IDs are positive, unique across tracks
+// and clips, never reused within a project (NextID only grows), and are the same
+// IDs the engine shim is driven with.
+package project
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"path"
+	"strings"
+)
+
+// SchemaVersion is the project.json format this build writes and reads.
+const SchemaVersion = 1
+
+// Value ranges, matching what the engine shim accepts.
+const (
+	MinTempo, MaxTempo         = 20.0, 400.0
+	MinGainDB                  = -100.0
+	MaxTrackGainDB, MaxClipGDB = 12.0, 24.0
+)
+
+type Project struct {
+	SchemaVersion int     `json:"schemaVersion"`
+	Name          string  `json:"name"`
+	TempoBPM      float64 `json:"tempoBpm"`
+	TimeSig       TimeSig `json:"timeSig"`
+	Master        Master  `json:"master"`
+	Tracks        []Track `json:"tracks"` // display order
+	NextID        int64   `json:"nextId"`
+}
+
+type TimeSig struct {
+	Num int `json:"num"`
+	Den int `json:"den"`
+}
+
+type Master struct {
+	GainDB float64 `json:"gainDb"`
+}
+
+type Track struct {
+	ID     int64   `json:"id"`
+	Name   string  `json:"name"`
+	Color  string  `json:"color,omitempty"` // CSS colour, UI-only
+	GainDB float64 `json:"gainDb"`
+	Pan    float64 `json:"pan"` // -1 (left) .. +1 (right)
+	Mute   bool    `json:"mute"`
+	Solo   bool    `json:"solo"`
+	Clips  []Clip  `json:"clips"` // any order; may overlap
+}
+
+// Clip plays [Offset, Offset+Length) of Source, starting at Start on the timeline.
+type Clip struct {
+	ID     int64   `json:"id"`
+	Name   string  `json:"name"`
+	Source string  `json:"source"` // bundle-relative, slash-separated, under audio/
+	Start  float64 `json:"start"`
+	Offset float64 `json:"offset"`
+	Length float64 `json:"length"`
+	GainDB float64 `json:"gainDb"`
+}
+
+// New returns an empty project with defaults.
+func New(name string) *Project {
+	return &Project{
+		SchemaVersion: SchemaVersion,
+		Name:          name,
+		TempoBPM:      120,
+		TimeSig:       TimeSig{4, 4},
+		Tracks:        []Track{},
+		NextID:        1,
+	}
+}
+
+// NewID allocates the next ID.
+func (p *Project) NewID() int64 {
+	id := p.NextID
+	p.NextID++
+	return id
+}
+
+// Clone returns a deep copy.
+func (p *Project) Clone() *Project {
+	c := *p
+	c.Tracks = make([]Track, len(p.Tracks))
+	for i, t := range p.Tracks {
+		t.Clips = append([]Clip{}, t.Clips...)
+		c.Tracks[i] = t
+	}
+	return &c
+}
+
+// Track returns the track with id and its index, or nil, -1.
+func (p *Project) Track(id int64) (*Track, int) {
+	for i := range p.Tracks {
+		if p.Tracks[i].ID == id {
+			return &p.Tracks[i], i
+		}
+	}
+	return nil, -1
+}
+
+// Clip returns the clip with id and the track holding it, or nil, nil.
+func (p *Project) Clip(id int64) (*Clip, *Track) {
+	for i := range p.Tracks {
+		t := &p.Tracks[i]
+		for j := range t.Clips {
+			if t.Clips[j].ID == id {
+				return &t.Clips[j], t
+			}
+		}
+	}
+	return nil, nil
+}
+
+// Sources lists every distinct clip source, in first-use order.
+func (p *Project) Sources() []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, t := range p.Tracks {
+		for _, c := range t.Clips {
+			if !seen[c.Source] {
+				seen[c.Source] = true
+				out = append(out, c.Source)
+			}
+		}
+	}
+	return out
+}
+
+// Length is the end of the last clip, in seconds.
+func (p *Project) Length() float64 {
+	var end float64
+	for _, t := range p.Tracks {
+		for _, c := range t.Clips {
+			end = max(end, c.Start+c.Length)
+		}
+	}
+	return end
+}
+
+// ValidationError lists everything wrong with a project, not just the first problem.
+type ValidationError struct{ Problems []string }
+
+func (e *ValidationError) Error() string {
+	return "invalid project: " + strings.Join(e.Problems, "; ")
+}
+
+// Validate checks structure and ranges. It does not touch the file system.
+func (p *Project) Validate() error {
+	var probs []string
+	bad := func(format string, a ...any) { probs = append(probs, fmt.Sprintf(format, a...)) }
+	finite := func(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }
+	inRange := func(v, lo, hi float64) bool { return finite(v) && v >= lo && v <= hi }
+
+	if p.SchemaVersion != SchemaVersion {
+		bad("schemaVersion %d, want %d", p.SchemaVersion, SchemaVersion)
+	}
+	if !inRange(p.TempoBPM, MinTempo, MaxTempo) {
+		bad("tempo %v outside %v..%v", p.TempoBPM, MinTempo, MaxTempo)
+	}
+	if p.TimeSig.Num < 1 || p.TimeSig.Num > 32 {
+		bad("time signature numerator %d outside 1..32", p.TimeSig.Num)
+	}
+	switch p.TimeSig.Den {
+	case 1, 2, 4, 8, 16, 32:
+	default:
+		bad("time signature denominator %d is not a power of two up to 32", p.TimeSig.Den)
+	}
+	if !inRange(p.Master.GainDB, MinGainDB, MaxTrackGainDB) {
+		bad("master gain %v dB out of range", p.Master.GainDB)
+	}
+
+	ids := map[int64]string{}
+	useID := func(id int64, what string) {
+		switch {
+		case id <= 0:
+			bad("%s has non-positive id %d", what, id)
+		case id >= p.NextID:
+			bad("%s id %d is not below nextId %d", what, id, p.NextID)
+		case ids[id] != "":
+			bad("id %d used by both %s and %s", id, ids[id], what)
+		default:
+			ids[id] = what
+		}
+	}
+
+	for _, t := range p.Tracks {
+		tw := fmt.Sprintf("track %d", t.ID)
+		useID(t.ID, tw)
+		if !inRange(t.GainDB, MinGainDB, MaxTrackGainDB) {
+			bad("%s gain %v dB out of range", tw, t.GainDB)
+		}
+		if !inRange(t.Pan, -1, 1) {
+			bad("%s pan %v outside -1..1", tw, t.Pan)
+		}
+		for _, c := range t.Clips {
+			cw := fmt.Sprintf("clip %d", c.ID)
+			useID(c.ID, cw)
+			if !finite(c.Start) || c.Start < 0 {
+				bad("%s start %v is negative", cw, c.Start)
+			}
+			if !finite(c.Offset) || c.Offset < 0 {
+				bad("%s offset %v is negative", cw, c.Offset)
+			}
+			if !finite(c.Length) || c.Length <= 0 {
+				bad("%s length %v is not positive", cw, c.Length)
+			}
+			if !inRange(c.GainDB, MinGainDB, MaxClipGDB) {
+				bad("%s gain %v dB out of range", cw, c.GainDB)
+			}
+			if err := checkSource(c.Source); err != nil {
+				bad("%s: %v", cw, err)
+			}
+		}
+	}
+
+	if len(probs) > 0 {
+		return &ValidationError{probs}
+	}
+	return nil
+}
+
+// checkSource requires a clean, relative, slash-separated path inside audio/.
+func checkSource(s string) error {
+	if s == "" {
+		return errors.New("empty source")
+	}
+	if strings.Contains(s, `\`) || path.IsAbs(s) || path.Clean(s) != s ||
+		!strings.HasPrefix(s, AudioDir+"/") || len(s) == len(AudioDir)+1 {
+		return fmt.Errorf("source %q must be a clean relative path under %s/", s, AudioDir)
+	}
+	return nil
+}

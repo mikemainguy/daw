@@ -1,9 +1,9 @@
 // C shim over Tracktion Engine. See include/engine_c_api.h for the threading contract.
 //
-// Real-time rule (pri-0f6tvp1): nothing in this file runs on the audio thread except
-// what Tracktion itself does. The audio thread writes master levels into a
-// LevelMeasurer::Client (Tracktion's own lock-free-ish spin-locked hand-off); the
-// rest of what Go polls is atomics refreshed by a message-thread timer.
+// Real-time rule (pri-0f6tvp1): the only code of ours that runs on the audio thread
+// is MeterTapPlugin::applyToBuffer, which does arithmetic and atomic max-updates
+// into engine-owned slots: no locks, no allocation, no calls out. Everything else
+// Go polls is atomics, or state guarded by a mutex the audio thread never takes.
 
 #include <juce_core/juce_core.h>
 #include <juce_events/juce_events.h>
@@ -12,7 +12,10 @@
 
 #include "engine_c_api.h"
 
+#include <array>
 #include <atomic>
+#include <cmath>
+#include <cstdlib>
 #include <map>
 #include <mutex>
 #include <string>
@@ -25,11 +28,112 @@ namespace juce { void initialiseNSApplication(); }
 
 namespace
 {
-struct ClipRecord
+static_assert (std::atomic<float>::is_always_lock_free, "meter slots must be lock-free");
+
+// Peaks written by the audio thread (atomic max), taken-and-cleared by the poller.
+struct MeterSlot
 {
-    juce::File file;
-    engine_clip_info_t info {};
+    std::array<std::atomic<float>, ENGINE_MAX_METER_CHANNELS> peak {};   // linear magnitude
+    std::atomic<int> numChannels { 0 };
+
+    // Poller side: returns peak dB since the last call and resets it.
+    float takeDb (int ch) noexcept
+    {
+        const float g = peak[(size_t) ch].exchange (0.0f, std::memory_order_acq_rel);
+        return g > 0.0f ? juce::Decibels::gainToDecibels (g, -100.0f) : -100.0f;
+    }
 };
+
+//==============================================================================
+// A pass-through plugin placed last in a chain: applies a smoothed gain (used as
+// the master fader, so the master meter is post-fader) and publishes per-channel
+// peaks into a MeterSlot. The slot is attached by the message thread after the
+// plugin is inserted; the audio thread only ever loads the pointer.
+class MeterTapPlugin : public te::Plugin
+{
+public:
+    explicit MeterTapPlugin (te::PluginCreationInfo info) : te::Plugin (info) {}
+    ~MeterTapPlugin() override { notifyListenersOfDeletion(); }
+
+    static const char* xmlTypeName;
+
+    static juce::ValueTree create()
+    {
+        juce::ValueTree v (te::IDs::PLUGIN);
+        v.setProperty (te::IDs::type, xmlTypeName, nullptr);
+        return v;
+    }
+
+    juce::String getName() const override                 { return "Meter Tap"; }
+    juce::String getPluginType() override                 { return xmlTypeName; }
+    juce::String getShortName (int) override              { return "Tap"; }
+    juce::String getSelectableDescription() override      { return "Meter Tap"; }
+    bool canBeDisabled() override                         { return false; }
+    bool shouldMeasureCpuUsage() const noexcept final     { return false; }
+    int getNumOutputChannelsGivenInputs (int n) override  { return n; }
+    BusLayout getBusses() const override                  { return BusLayout::singlePassThrough(); }
+
+    void initialise (const te::PluginInitialisationInfo& info) override
+    {
+        smoothed.reset (info.sampleRate, 0.02);
+        smoothed.setCurrentAndTargetValue (targetGain.load (std::memory_order_relaxed));
+    }
+
+    void deinitialise() override {}
+
+    void applyToBuffer (const te::PluginRenderContext& fc) override
+    {
+        if (fc.destBuffer == nullptr || fc.bufferNumSamples <= 0)
+            return;
+
+        auto& buf = *fc.destBuffer;
+        const int start = fc.bufferStartSample, n = fc.bufferNumSamples;
+
+        smoothed.setTargetValue (targetGain.load (std::memory_order_relaxed));
+
+        if (smoothed.isSmoothing())
+        {
+            const float g0 = smoothed.getCurrentValue();
+            const float g1 = smoothed.skip (n);
+            buf.applyGainRamp (start, n, g0, g1);
+        }
+        else if (const float g = smoothed.getTargetValue(); g != 1.0f)
+        {
+            buf.applyGain (start, n, g);
+        }
+
+        if (auto* s = slot.load (std::memory_order_acquire))
+        {
+            const int numCh = juce::jmin (buf.getNumChannels(), ENGINE_MAX_METER_CHANNELS);
+            s->numChannels.store (numCh, std::memory_order_relaxed);
+
+            for (int ch = 0; ch < numCh; ++ch)
+            {
+                const float pk = buf.getMagnitude (ch, start, n);
+                auto& a = s->peak[(size_t) ch];
+                float cur = a.load (std::memory_order_relaxed);
+
+                while (pk > cur && ! a.compare_exchange_weak (cur, pk, std::memory_order_acq_rel))
+                    ;
+            }
+        }
+    }
+
+    void setGainDb (float db) noexcept
+    {
+        targetGain.store (juce::Decibels::decibelsToGain (db, -100.0f), std::memory_order_relaxed);
+    }
+
+    std::atomic<MeterSlot*> slot { nullptr };
+
+private:
+    std::atomic<float> targetGain { 1.0f };
+    juce::SmoothedValue<float> smoothed { 1.0f };   // audio thread only (after initialise)
+
+    JUCE_DECLARE_NON_COPYABLE (MeterTapPlugin)
+};
+
+const char* MeterTapPlugin::xmlTypeName = "dawMeterTap";
 
 // Device/transport facts refreshed on the message thread, read lock-free by Go.
 struct PolledState
@@ -37,13 +141,35 @@ struct PolledState
     std::atomic<double> sampleRate { 0 };
     std::atomic<int> bufferSize { 0 }, outLatency { 0 }, inLatency { 0 }, xruns { 0 };
 };
+
+// Engine-wide policy.
+//
+// Audio CPUs: Tracktion's default spreads the playback graph over every core with
+// worker threads. On Apple Silicon those workers are not in the device's audio
+// workgroup, get descheduled, and the audio thread overruns waiting for them:
+// measured 1 xrun per 10 s with 8 tracks at 3% CPU, versus 0 single-threaded
+// (at 1% CPU). So render on the audio thread alone until multi-core rendering
+// joins the workgroup. DAW_AUDIO_CPUS overrides, for experiments.
+struct DawBehaviour : te::EngineBehaviour
+{
+    int getNumberOfCPUsToUseForAudio() override
+    {
+        if (auto* v = std::getenv ("DAW_AUDIO_CPUS"))
+            return juce::jmax (1, std::atoi (v));
+        return 1;
+    }
+};
+
+te::TimePosition tp (double s)  { return te::TimePosition::fromSeconds (s); }
+te::TimeDuration td (double s)  { return te::TimeDuration::fromSeconds (s); }
 } // namespace
 
 struct engine : private juce::Timer
 {
     engine()
     {
-        tracktionEngine = std::make_unique<te::Engine> ("audio-daw");
+        tracktionEngine = std::make_unique<te::Engine> ("audio-daw", nullptr, std::make_unique<DawBehaviour>());
+        tracktionEngine->getPluginManager().createBuiltInType<MeterTapPlugin>();
         formats.registerBasicFormats();
         startTimerHz (20);
     }
@@ -53,38 +179,14 @@ struct engine : private juce::Timer
         stopTimer();
         {
             std::lock_guard lock (editMutex);
-            detachMeters();
+            masterTap = nullptr;
+            meteredContext = nullptr;
             edit.reset();
         }
         tracktionEngine.reset();
     }
 
     // ---- message thread only -------------------------------------------------
-    void attachMeters()
-    {
-        auto* ctx = edit != nullptr ? edit->getCurrentPlaybackContext() : nullptr;
-
-        if (ctx == meteredContext)
-            return;
-
-        detachMeters();
-
-        if (ctx != nullptr)
-        {
-            ctx->masterLevels.addClient (masterClient);
-            meteredContext = ctx;
-        }
-    }
-
-    void detachMeters()
-    {
-        if (meteredContext != nullptr)
-            meteredContext->masterLevels.removeClient (masterClient);
-
-        meteredContext = nullptr;
-        masterClient.reset();
-    }
-
     void timerCallback() override
     {
         // Tracktion stops transports when it rebuilds devices (e.g. its first MIDI
@@ -106,7 +208,7 @@ struct engine : private juce::Timer
         if (edit != nullptr && edit->getCurrentPlaybackContext() != meteredContext)
         {
             std::lock_guard lock (editMutex);
-            attachMeters();
+            meteredContext = edit->getCurrentPlaybackContext();
         }
 
         auto& dm = tracktionEngine->getDeviceManager().deviceManager;
@@ -121,22 +223,193 @@ struct engine : private juce::Timer
         }
     }
 
+    // Appends a MeterTap to a plugin list and attaches it to a slot.
+    static juce::ReferenceCountedObjectPtr<MeterTapPlugin> addTap (te::PluginList& list, MeterSlot& s)
+    {
+        auto p = list.insertPlugin (MeterTapPlugin::create(), -1);
+        juce::ReferenceCountedObjectPtr<MeterTapPlugin> tap (dynamic_cast<MeterTapPlugin*> (p.get()));
+
+        if (tap == nullptr)
+            throw std::runtime_error ("could not create meter tap plugin");
+
+        tap->slot.store (&s, std::memory_order_release);
+        return tap;
+    }
+
+    void installEdit (std::unique_ptr<te::Edit> newEdit, std::map<int64_t, te::EditItemID> newTracks,
+                      std::map<int64_t, te::EditItemID> newClips,
+                      juce::ReferenceCountedObjectPtr<MeterTapPlugin> newTap)
+    {
+        std::lock_guard lock (editMutex);
+
+        if (edit != nullptr)
+            edit->getTransport().stop (false, true);
+
+        wantPlaying = false;
+        meteredContext = nullptr;
+        masterTap = nullptr;
+        edit = std::move (newEdit);
+        trackIds = std::move (newTracks);
+        clipIds = std::move (newClips);
+        masterTap = std::move (newTap);
+
+        for (auto& p : masterSlot.peak)
+            p.store (0.0f);
+
+        edit->getTransport().ensureContextAllocated();
+        meteredContext = edit->getCurrentPlaybackContext();
+    }
+
+    // ---- ID lookups (message thread) -----------------------------------------
+    te::AudioTrack* track (int64_t id) const
+    {
+        if (edit == nullptr) return nullptr;
+        auto it = trackIds.find (id);
+        return it == trackIds.end() ? nullptr
+                                    : dynamic_cast<te::AudioTrack*> (te::findTrackForID (*edit, it->second));
+    }
+
+    te::WaveAudioClip* clip (int64_t id) const
+    {
+        if (edit == nullptr) return nullptr;
+        auto it = clipIds.find (id);
+        return it == clipIds.end() ? nullptr
+                                   : dynamic_cast<te::WaveAudioClip*> (te::findClipForID (*edit, it->second));
+    }
+
+    // ---- shared edit-building helpers (message thread, any Edit) ------------
+    // The track an insert at `index` among audio tracks should follow; `skip` is a
+    // track being moved (excluded from the count).
+    static te::Track* precedingFor (te::Edit& ed, int32_t index, te::Track* skip)
+    {
+        juce::Array<te::AudioTrack*> audio;
+
+        for (auto* t : te::getAudioTracks (ed))
+            if (t != skip)
+                audio.add (t);
+
+        if (index < 0 || index > audio.size())
+            index = audio.size();
+
+        if (index > 0)
+            return audio[index - 1];
+
+        // Index 0: after the global tracks (tempo/marker/chord/arranger), before any audio track.
+        te::Track* preceding = nullptr;
+
+        for (auto* t : te::getTopLevelTracks (ed))
+        {
+            if (dynamic_cast<te::AudioTrack*> (t) != nullptr)
+                break;
+            if (t != skip)
+                preceding = t;
+        }
+
+        return preceding;
+    }
+
+    static void applyTrack (te::AudioTrack& t, const engine_track_desc_t& d)
+    {
+        if (auto* vp = t.getVolumePlugin())
+        {
+            vp->setVolumeDb (juce::jlimit (-100.0f, 12.0f, d.gain_db));
+            vp->setPan (juce::jlimit (-1.0f, 1.0f, d.pan));
+        }
+
+        if (t.isMuted (false) != (d.mute != 0)) t.setMute (d.mute != 0);
+        if (t.isSolo (false) != (d.solo != 0))  t.setSolo (d.solo != 0);
+    }
+
+    static te::ClipPosition clipPos (const engine_clip_desc_t& d)
+    {
+        return { { tp (d.start_sec), td (d.length_sec) }, td (d.offset_sec) };
+    }
+
+    static bool validClip (const engine_clip_desc_t& d)
+    {
+        return std::isfinite (d.start_sec) && std::isfinite (d.offset_sec) && std::isfinite (d.length_sec)
+            && d.start_sec >= 0 && d.offset_sec >= 0 && d.length_sec > 0;
+    }
+
+    // Tracktion plays clips through memory-mapped readers that a background thread
+    // fills. A file the cache has not opened yet has no blocks mapped when the
+    // rebuilt graph first reads it, which overran the audio thread (measured: one
+    // xrun per first use of a file during playback). So open and read it through
+    // the cache here, on the message thread, before the graph can need it, and keep
+    // that reader so the file stays open.
+    void warmFile (const juce::File& file, double offsetSec)
+    {
+        const auto key = file.getFullPathName();
+
+        if (warmReaders.count (key) == 0)
+        {
+            te::AudioFile af (*tracktionEngine, file);
+            auto r = tracktionEngine->getAudioFileManager().cache.createReader (af);
+
+            if (r == nullptr || r->getSampleRate() <= 0)
+                throw std::runtime_error ("unreadable audio file: " + key.toStdString());
+
+            warmReaders[key] = r;
+        }
+
+        auto& r = warmReaders[key];
+        constexpr int n = 4096;
+        const int nch = juce::jlimit (1, 2, r->getNumChannels());
+        std::array<std::array<int, n>, 2> scratch {};
+        int* dest[2] = { scratch[0].data(), scratch[1].data() };
+        r->setReadPosition ((te::SampleCount) (offsetSec * r->getSampleRate()));
+        r->readSamples (dest, nch, 0, n, 1000);
+    }
+
+    te::WaveAudioClip* insertClip (te::AudioTrack& t, const engine_clip_desc_t& d)
+    {
+        const juce::File file (juce::String::fromUTF8 (d.path));
+
+        if (! file.existsAsFile())
+            throw std::runtime_error ("no such file: " + file.getFullPathName().toStdString());
+
+        warmFile (file, d.offset_sec);
+
+        auto c = t.insertWaveClip (file.getFileNameWithoutExtension(), file, clipPos (d), false);
+
+        if (c == nullptr)
+            throw std::runtime_error ("could not insert clip from " + file.getFullPathName().toStdString());
+
+        c->setGainDB (juce::jlimit (-100.0f, 24.0f, d.gain_db));
+        return c.get();
+    }
+
+    static void setTempo (te::Edit& ed, double bpm, int num, int den)
+    {
+        if (auto* t = ed.tempoSequence.getTempo (0))
+            t->setBpm (juce::jlimit (20.0, 400.0, bpm));
+
+        if (auto* ts = ed.tempoSequence.getTimeSig (0))
+        {
+            ts->numerator = juce::jlimit (1, 32, num);
+            ts->denominator = juce::jlimit (1, 32, den);
+        }
+    }
+
     // --------------------------------------------------------------------------
     std::unique_ptr<te::Engine> tracktionEngine;
+
+    // Declared before `edit` so it outlives every plugin that points at it.
+    MeterSlot masterSlot;
+
     std::unique_ptr<te::Edit> edit;
+    std::map<int64_t, te::EditItemID> trackIds, clipIds;
+    juce::ReferenceCountedObjectPtr<MeterTapPlugin> masterTap;
 
     // Guards edit/meteredContext swaps against the Go poller. The poller only
-    // try_locks, so it can never stall the message thread (and never the audio thread).
+    // try_locks, so it can never stall the message thread; the audio thread never takes it.
     std::mutex editMutex;
     te::EditPlaybackContext* meteredContext = nullptr;
-    te::LevelMeasurer::Client masterClient;
     PolledState polled;
     std::atomic<bool> wantPlaying { false };
 
     juce::AudioFormatManager formats;
-    std::mutex clipsMutex;
-    std::map<int32_t, ClipRecord> clips;
-    int32_t nextClipId = 1;
+    std::map<juce::String, te::AudioFileCache::Reader::Ptr> warmReaders;   // message thread
 
     std::mutex errorMutex;
     std::string lastError;
@@ -183,6 +456,18 @@ int onMessageThread (engine* e, Fn&& fn)
 
     return *result;
 }
+
+// Same, but fails with NO_EDIT when nothing is loaded.
+template <typename Fn>
+int withEdit (engine* e, Fn&& fn)
+{
+    return onMessageThread (e, [&]() -> int
+    {
+        if (e->edit == nullptr)
+            return ENGINE_ERR_NO_EDIT;
+        return fn (*e->edit);
+    });
+}
 } // namespace
 
 extern "C" {
@@ -227,127 +512,266 @@ const char* engine_last_error (engine_t* e)
     return e->lastError.c_str();
 }
 
-int engine_load_file (engine_t* e, const char* path, engine_clip_info_t* out)
+//==============================================================================
+int engine_build_edit (engine_t* e, const engine_edit_desc_t* d)
 {
-    if (path == nullptr || out == nullptr)
+    if (d == nullptr || d->num_tracks < 0 || d->num_clips < 0
+        || (d->num_tracks > 0 && d->tracks == nullptr) || (d->num_clips > 0 && d->clips == nullptr))
         return ENGINE_ERR_BAD_ARG;
 
-    const juce::File file (juce::String::fromUTF8 (path));
-
     return onMessageThread (e, [&]() -> int
     {
-        if (! file.existsAsFile())
+        // Build off to the side; only a fully built Edit replaces the live one.
+        auto ed = te::createEmptyEdit (*e->tracktionEngine, juce::File());
+
+        for (auto* t : te::getAudioTracks (*ed))
+            ed->deleteTrack (t);
+
+        engine::setTempo (*ed, d->tempo_bpm, d->time_sig_num, d->time_sig_den);
+
+        std::map<int64_t, te::EditItemID> tracks, clips;
+        std::map<int64_t, te::AudioTrack*> byId;
+        te::Track* preceding = engine::precedingFor (*ed, 0, nullptr);
+
+        for (int i = 0; i < d->num_tracks; ++i)
         {
-            e->setError ("no such file: " + file.getFullPathName().toStdString());
-            return ENGINE_ERR;
+            const auto& tdesc = d->tracks[i];
+
+            if (byId.count (tdesc.id) != 0)
+            {
+                e->setError ("duplicate track id " + std::to_string (tdesc.id));
+                return ENGINE_ERR_BAD_ARG;
+            }
+
+            auto t = ed->insertNewAudioTrack (te::TrackInsertPoint (nullptr, preceding), nullptr);
+
+            if (t == nullptr)
+                throw std::runtime_error ("could not create track");
+
+            engine::applyTrack (*t, tdesc);
+            tracks[tdesc.id] = t->itemID;
+            byId[tdesc.id] = t.get();
+            preceding = t.get();
         }
 
-        te::AudioFile audioFile (*e->tracktionEngine, file);
-
-        if (! audioFile.isValid())
+        for (int i = 0; i < d->num_clips; ++i)
         {
-            e->setError ("unsupported audio file: " + file.getFullPathName().toStdString());
-            return ENGINE_ERR;
+            const auto& cd = d->clips[i];
+            auto it = byId.find (cd.track_id);
+
+            if (it == byId.end() || clips.count (cd.id) != 0 || cd.path == nullptr || ! engine::validClip (cd))
+            {
+                e->setError ("bad clip " + std::to_string (cd.id));
+                return ENGINE_ERR_BAD_ARG;
+            }
+
+            clips[cd.id] = e->insertClip (*it->second, cd)->itemID;
         }
 
-        auto newEdit = te::createEmptyEdit (*e->tracktionEngine, juce::File());
-        newEdit->ensureNumberOfAudioTracks (1);
-        auto* track = te::getAudioTracks (*newEdit)[0];
-        const auto length = te::TimeDuration::fromSeconds (audioFile.getLength());
+        auto tap = engine::addTap (ed->getMasterPluginList(), e->masterSlot);
+        tap->setGainDb (d->master_gain_db);
 
-        auto clip = track->insertWaveClip (file.getFileNameWithoutExtension(), file,
-                                           { { {}, length }, {} }, false);
-        if (clip == nullptr)
-        {
-            e->setError ("could not insert clip");
-            return ENGINE_ERR;
-        }
-
-        auto& transport = newEdit->getTransport();
-        transport.setLoopRange (clip->getEditTimeRange());
-        transport.looping = true;
-        transport.setPosition (te::TimePosition());
-
-        {
-            std::lock_guard lock (e->editMutex);
-            e->detachMeters();
-
-            if (e->edit != nullptr)
-                e->edit->getTransport().stop (false, true);
-
-            e->wantPlaying = false;
-            e->edit = std::move (newEdit);
-            e->edit->getTransport().ensureContextAllocated();
-            e->attachMeters();
-        }
-
-        engine_clip_info_t info {};
-        info.length_sec = audioFile.getLength();
-        info.sample_rate = audioFile.getSampleRate();
-        info.num_channels = audioFile.getNumChannels();
-        info.num_frames = audioFile.getLengthInSamples();
-
-        std::lock_guard lock (e->clipsMutex);
-        info.clip_id = e->nextClipId++;
-        e->clips[info.clip_id] = { file, info };
-        *out = info;
+        e->installEdit (std::move (ed), std::move (tracks), std::move (clips), std::move (tap));
         return ENGINE_OK;
     });
 }
 
-int engine_play (engine_t* e)
+int engine_set_tempo (engine_t* e, double bpm, int32_t num, int32_t den)
 {
-    return onMessageThread (e, [&]() -> int
+    return withEdit (e, [&] (te::Edit& ed) -> int
     {
-        if (e->edit == nullptr) return ENGINE_ERR_NO_EDIT;
-        e->wantPlaying = true;
-        e->edit->getTransport().play (false);
-        return ENGINE_OK;
-    });
-}
-
-int engine_stop (engine_t* e)
-{
-    return onMessageThread (e, [&]() -> int
-    {
-        if (e->edit == nullptr) return ENGINE_ERR_NO_EDIT;
-        e->wantPlaying = false;
-        e->edit->getTransport().stop (false, false);
-        return ENGINE_OK;
-    });
-}
-
-int engine_set_position (engine_t* e, double seconds)
-{
-    return onMessageThread (e, [&]() -> int
-    {
-        if (e->edit == nullptr) return ENGINE_ERR_NO_EDIT;
-        e->edit->getTransport().setPosition (te::TimePosition::fromSeconds (std::max (0.0, seconds)));
-        return ENGINE_OK;
-    });
-}
-
-int engine_set_looping (engine_t* e, int32_t looping)
-{
-    return onMessageThread (e, [&]() -> int
-    {
-        if (e->edit == nullptr) return ENGINE_ERR_NO_EDIT;
-        e->edit->getTransport().looping = looping != 0;
+        engine::setTempo (ed, bpm, num, den);
         return ENGINE_OK;
     });
 }
 
 int engine_set_master_gain_db (engine_t* e, float db)
 {
-    return onMessageThread (e, [&]() -> int
+    return withEdit (e, [&] (te::Edit&) -> int
     {
-        if (e->edit == nullptr) return ENGINE_ERR_NO_EDIT;
-        if (auto vol = e->edit->getMasterVolumePlugin())
-            vol->setVolumeDb (juce::jlimit (-100.0f, 6.0f, db));
+        if (e->masterTap != nullptr)
+            e->masterTap->setGainDb (juce::jlimit (-100.0f, 12.0f, db));
         return ENGINE_OK;
     });
 }
 
+int engine_track_add (engine_t* e, const engine_track_desc_t* d, int32_t index)
+{
+    if (d == nullptr)
+        return ENGINE_ERR_BAD_ARG;
+
+    return withEdit (e, [&] (te::Edit& ed) -> int
+    {
+        if (e->trackIds.count (d->id) != 0)
+            return ENGINE_ERR_BAD_ARG;
+
+        auto t = ed.insertNewAudioTrack (te::TrackInsertPoint (nullptr, engine::precedingFor (ed, index, nullptr)), nullptr);
+
+        if (t == nullptr)
+            throw std::runtime_error ("could not create track");
+
+        engine::applyTrack (*t, *d);
+        e->trackIds[d->id] = t->itemID;
+        return ENGINE_OK;
+    });
+}
+
+int engine_track_remove (engine_t* e, int64_t id)
+{
+    return withEdit (e, [&] (te::Edit& ed) -> int
+    {
+        auto* t = e->track (id);
+
+        if (t == nullptr)
+            return ENGINE_ERR_BAD_ARG;
+
+        for (auto* c : t->getClips())
+            for (auto it = e->clipIds.begin(); it != e->clipIds.end();)
+                it = it->second == c->itemID ? e->clipIds.erase (it) : std::next (it);
+
+        ed.deleteTrack (t);
+        e->trackIds.erase (id);
+        return ENGINE_OK;
+    });
+}
+
+int engine_track_move (engine_t* e, int64_t id, int32_t index)
+{
+    return withEdit (e, [&] (te::Edit& ed) -> int
+    {
+        auto* t = e->track (id);
+
+        if (t == nullptr)
+            return ENGINE_ERR_BAD_ARG;
+
+        ed.moveTrack (t, te::TrackInsertPoint (nullptr, engine::precedingFor (ed, index, t)));
+        return ENGINE_OK;
+    });
+}
+
+int engine_track_set (engine_t* e, const engine_track_desc_t* d)
+{
+    if (d == nullptr)
+        return ENGINE_ERR_BAD_ARG;
+
+    return withEdit (e, [&] (te::Edit&) -> int
+    {
+        auto* t = e->track (d->id);
+
+        if (t == nullptr)
+            return ENGINE_ERR_BAD_ARG;
+
+        engine::applyTrack (*t, *d);
+        return ENGINE_OK;
+    });
+}
+
+int engine_clip_add (engine_t* e, const engine_clip_desc_t* d)
+{
+    if (d == nullptr || d->path == nullptr || ! engine::validClip (*d))
+        return ENGINE_ERR_BAD_ARG;
+
+    return withEdit (e, [&] (te::Edit&) -> int
+    {
+        auto* t = e->track (d->track_id);
+
+        if (t == nullptr || e->clipIds.count (d->id) != 0)
+            return ENGINE_ERR_BAD_ARG;
+
+        e->clipIds[d->id] = e->insertClip (*t, *d)->itemID;
+        return ENGINE_OK;
+    });
+}
+
+int engine_clip_set (engine_t* e, const engine_clip_desc_t* d)
+{
+    if (d == nullptr || ! engine::validClip (*d))
+        return ENGINE_ERR_BAD_ARG;
+
+    return withEdit (e, [&] (te::Edit&) -> int
+    {
+        auto* c = e->clip (d->id);
+        auto* t = e->track (d->track_id);
+
+        if (c == nullptr || t == nullptr)
+            return ENGINE_ERR_BAD_ARG;
+
+        if (c->getTrack() != t && ! c->moveTo (*t))
+            throw std::runtime_error ("could not move clip to track");
+
+        c->setPosition (engine::clipPos (*d));
+        c->setGainDB (juce::jlimit (-100.0f, 24.0f, d->gain_db));
+        return ENGINE_OK;
+    });
+}
+
+int engine_clip_remove (engine_t* e, int64_t id)
+{
+    return withEdit (e, [&] (te::Edit&) -> int
+    {
+        auto* c = e->clip (id);
+
+        if (c == nullptr)
+            return ENGINE_ERR_BAD_ARG;
+
+        c->removeFromParent();
+        e->clipIds.erase (id);
+        return ENGINE_OK;
+    });
+}
+
+//==============================================================================
+int engine_play (engine_t* e)
+{
+    return withEdit (e, [&] (te::Edit& ed) -> int
+    {
+        e->wantPlaying = true;
+        ed.getTransport().play (false);
+        return ENGINE_OK;
+    });
+}
+
+int engine_stop (engine_t* e)
+{
+    return withEdit (e, [&] (te::Edit& ed) -> int
+    {
+        e->wantPlaying = false;
+        ed.getTransport().stop (false, false);
+        return ENGINE_OK;
+    });
+}
+
+int engine_set_position (engine_t* e, double seconds)
+{
+    return withEdit (e, [&] (te::Edit& ed) -> int
+    {
+        ed.getTransport().setPosition (tp (std::max (0.0, seconds)));
+        return ENGINE_OK;
+    });
+}
+
+int engine_set_looping (engine_t* e, int32_t looping)
+{
+    return withEdit (e, [&] (te::Edit& ed) -> int
+    {
+        ed.getTransport().looping = looping != 0;
+        return ENGINE_OK;
+    });
+}
+
+int engine_set_loop_range (engine_t* e, double start_sec, double end_sec)
+{
+    if (! (start_sec >= 0 && end_sec > start_sec))
+        return ENGINE_ERR_BAD_ARG;
+
+    return withEdit (e, [&] (te::Edit& ed) -> int
+    {
+        ed.getTransport().setLoopRange ({ tp (start_sec), tp (end_sec) });
+        return ENGINE_OK;
+    });
+}
+
+//==============================================================================
 int engine_configure_device (engine_t* e, int32_t buffer_size, double sample_rate)
 {
     return onMessageThread (e, [&]() -> int
@@ -400,6 +824,8 @@ int engine_get_meters (engine_t* e, engine_meters_t* out)
     out->xruns = e->polled.xruns.load();
     out->cpu = e->tracktionEngine->getDeviceManager().getCpuUsage();
 
+    // Only the context pointer needs the lock (it is swapped with the Edit); the
+    // peaks are atomics shared with the audio thread, which never takes this lock.
     std::unique_lock lock (e->editMutex, std::try_to_lock);
 
     if (! lock.owns_lock())
@@ -413,31 +839,53 @@ int engine_get_meters (engine_t* e, engine_meters_t* out)
     out->position_sec = ctx->getAudibleTimelineTime().inSeconds();
     out->playing = ctx->isPlaying() ? 1 : 0;
 
-    const int n = juce::jlimit (0, ENGINE_MAX_METER_CHANNELS, e->masterClient.getNumChannelsUsed());
+    auto& slot = e->masterSlot;
+    const int n = juce::jlimit (0, ENGINE_MAX_METER_CHANNELS, slot.numChannels.load (std::memory_order_relaxed));
     out->num_channels = n;
 
     for (int ch = 0; ch < n; ++ch)
-        out->peak_db[ch] = e->masterClient.getAndClearAudioLevel (ch).dB;
+        out->peak_db[ch] = slot.takeDb (ch);
 
     return ENGINE_OK;
 }
 
-int engine_get_peaks (engine_t* e, int32_t clip_id, int32_t samples_per_bin,
-                      float* out, int32_t max_bins, int32_t* out_num_channels)
+int engine_audio_file_info (engine_t* e, const char* path, engine_audio_info_t* out)
 {
-    if (e == nullptr || out == nullptr || max_bins <= 0 || samples_per_bin <= 0)
+    if (e == nullptr || path == nullptr || out == nullptr)
         return ENGINE_ERR_BAD_ARG;
 
-    juce::File file;
+    try
     {
-        std::lock_guard lock (e->clipsMutex);
-        auto it = e->clips.find (clip_id);
+        const juce::File file (juce::String::fromUTF8 (path));
+        std::unique_ptr<juce::AudioFormatReader> reader (e->formats.createReaderFor (file));
 
-        if (it == e->clips.end())
-            return ENGINE_ERR_BAD_ARG;
+        if (reader == nullptr || reader->sampleRate <= 0)
+        {
+            e->setError ("unsupported or missing audio file: " + file.getFullPathName().toStdString());
+            return ENGINE_ERR;
+        }
 
-        file = it->second.file;
+        *out = {};
+        out->sample_rate = reader->sampleRate;
+        out->num_channels = (int32_t) reader->numChannels;
+        out->num_frames = reader->lengthInSamples;
+        out->length_sec = (double) reader->lengthInSamples / reader->sampleRate;
+        return ENGINE_OK;
     }
+    catch (const std::exception& ex)
+    {
+        e->setError (ex.what());
+        return ENGINE_ERR;
+    }
+}
+
+int engine_get_peaks (engine_t* e, const char* path, int32_t samples_per_bin,
+                      float* out, int32_t max_bins, int32_t* out_num_channels)
+{
+    if (e == nullptr || path == nullptr || out == nullptr || max_bins <= 0 || samples_per_bin <= 0)
+        return ENGINE_ERR_BAD_ARG;
+
+    const juce::File file (juce::String::fromUTF8 (path));
 
     try
     {

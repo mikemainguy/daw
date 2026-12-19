@@ -1,0 +1,345 @@
+package engine
+
+// Integration tests against the real engine and the default audio device. They
+// play quiet test tones (master at -30 dB), so they only run when asked:
+//
+//	DAW_AUDIO_TESTS=1 go test ./engine/      (or: make test-engine)
+//
+// The JUCE message loop must own the OS main thread, so TestMain runs the tests
+// on another goroutine and pumps RunLoop itself, exactly as main.go does.
+
+import (
+	"encoding/binary"
+	"errors"
+	"math"
+	"os"
+	"path/filepath"
+	"runtime"
+	"testing"
+	"time"
+)
+
+func init() { runtime.LockOSThread() }
+
+var eng *Engine
+
+func TestMain(m *testing.M) {
+	if os.Getenv("DAW_AUDIO_TESTS") == "" {
+		os.Exit(0) // nothing to do without the device; see the package comment
+	}
+	e, err := New()
+	if err != nil {
+		panic(err)
+	}
+	eng = e
+	code := 1
+	go func() {
+		defer Quit()
+		if err := eng.ConfigureDevice(128, 0); err != nil {
+			panic(err)
+		}
+		code = m.Run()
+	}()
+	RunLoop()
+	eng.Destroy()
+	os.Exit(code)
+}
+
+const testMasterDB = -30 // keep the tones quiet
+
+// writeTone writes a 48 kHz stereo 16-bit sine of the given length and amplitude.
+func writeTone(t *testing.T, name string, sec, hz, amp float64) string {
+	t.Helper()
+	const sr = 48000
+	n := int(sec * sr)
+	b := make([]byte, 44+n*4)
+	le := binary.LittleEndian
+	copy(b[0:], "RIFF")
+	le.PutUint32(b[4:], uint32(36+n*4))
+	copy(b[8:], "WAVEfmt ")
+	le.PutUint32(b[16:], 16)
+	le.PutUint16(b[20:], 1) // PCM
+	le.PutUint16(b[22:], 2)
+	le.PutUint32(b[24:], sr)
+	le.PutUint32(b[28:], sr*4)
+	le.PutUint16(b[32:], 4)
+	le.PutUint16(b[34:], 16)
+	copy(b[36:], "data")
+	le.PutUint32(b[40:], uint32(n*4))
+	for i := 0; i < n; i++ {
+		v := int16(amp * 32767 * math.Sin(2*math.Pi*hz*float64(i)/sr))
+		le.PutUint16(b[44+i*4:], uint16(v))
+		le.PutUint16(b[46+i*4:], uint16(v))
+	}
+	p := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(p, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func readMeters(t *testing.T) Meters {
+	t.Helper()
+	var m Meters
+	for i := 0; i < 50; i++ {
+		err := eng.ReadMeters(&m)
+		if err == nil {
+			return m
+		}
+		if !errors.Is(err, ErrBusy) {
+			t.Fatalf("ReadMeters: %v", err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("meters stayed busy")
+	return m
+}
+
+func peakOf(m Meters) float32 {
+	p := float32(-100)
+	for i := 0; i < m.NumChannels; i++ {
+		p = max(p, m.PeakDB[i])
+	}
+	return p
+}
+
+// level waits settle, discards what accumulated, then returns the loudest master
+// peak over the window.
+func level(t *testing.T, settle, window time.Duration) float32 {
+	t.Helper()
+	time.Sleep(settle)
+	readMeters(t)
+	time.Sleep(window)
+	return peakOf(readMeters(t))
+}
+
+type sample struct {
+	pos  float64
+	peak float32
+}
+
+// record polls meters every 20 ms for d, pairing each peak with the position.
+func record(t *testing.T, d time.Duration) []sample {
+	t.Helper()
+	var out []sample
+	readMeters(t)
+	for end := time.Now().Add(d); time.Now().Before(end); {
+		time.Sleep(20 * time.Millisecond)
+		m := readMeters(t)
+		out = append(out, sample{m.PositionSec, peakOf(m)})
+	}
+	return out
+}
+
+// loudest returns the max peak among samples whose position is in [from, to].
+func loudest(s []sample, from, to float64) (float32, int) {
+	p, n := float32(-100), 0
+	for _, x := range s {
+		if x.pos >= from && x.pos <= to {
+			p, n = max(p, x.peak), n+1
+		}
+	}
+	return p, n
+}
+
+func xruns(t *testing.T) int { return readMeters(t).XRuns }
+
+func TestNoEditYet(t *testing.T) {
+	if err := eng.Play(); !errors.Is(err, ErrNoEdit) {
+		t.Fatalf("Play before any edit: got %v, want ErrNoEdit", err)
+	}
+	if err := eng.AddTrack(TrackDesc{ID: 1}, -1); !errors.Is(err, ErrNoEdit) {
+		t.Fatalf("AddTrack before any edit: got %v, want ErrNoEdit", err)
+	}
+}
+
+func TestAudioFileInfo(t *testing.T) {
+	p := writeTone(t, "info.wav", 1.5, 440, 0.5)
+	info, err := eng.AudioFileInfo(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.SampleRate != 48000 || info.NumChannels != 2 || info.NumFrames != 72000 || math.Abs(info.LengthSec-1.5) > 1e-9 {
+		t.Fatalf("info = %+v", info)
+	}
+	if _, err := eng.AudioFileInfo(filepath.Join(t.TempDir(), "missing.wav")); err == nil {
+		t.Fatal("missing file: want error")
+	}
+	data, nch, err := eng.Peaks(p, 4800, 100)
+	if err != nil || nch != 2 || len(data) != 15*2*2 {
+		t.Fatalf("peaks: len=%d nch=%d err=%v", len(data), nch, err)
+	}
+	if data[1] < 0.45 || data[1] > 0.55 {
+		t.Fatalf("peak max = %v, want about 0.5", data[1])
+	}
+}
+
+// Acceptance (iss-3wa2kx7): an 8-track edit plays; muting silences it; solo
+// isolates; all with no xruns while editing during playback.
+func TestEightTracksMuteSolo(t *testing.T) {
+	tone := writeTone(t, "tone.wav", 4, 220, 0.25)
+	d := EditDesc{TempoBPM: 120, TimeSigNum: 4, TimeSigDen: 4, MasterGainDB: testMasterDB}
+	for i := int64(1); i <= 8; i++ {
+		d.Tracks = append(d.Tracks, TrackDesc{ID: i})
+		d.Clips = append(d.Clips, ClipDesc{ID: 100 + i, TrackID: i, Path: tone, LengthSec: 4})
+	}
+	if err := eng.BuildEdit(d); err != nil {
+		t.Fatal(err)
+	}
+	must(t, eng.SetLoopRange(0, 4))
+	must(t, eng.SetLooping(true))
+	must(t, eng.Play())
+	defer eng.Stop()
+
+	all := level(t, 700*time.Millisecond, 300*time.Millisecond)
+	x0 := xruns(t)
+	if all < -40 {
+		t.Fatalf("8 tracks playing: master %.1f dB, want > -40", all)
+	}
+
+	for i := int64(1); i <= 8; i++ {
+		must(t, eng.SetTrack(TrackDesc{ID: i, Mute: true}))
+	}
+	if muted := level(t, 300*time.Millisecond, 300*time.Millisecond); muted > -90 {
+		t.Fatalf("all muted: master %.1f dB, want silence", muted)
+	}
+
+	for i := int64(1); i <= 8; i++ {
+		must(t, eng.SetTrack(TrackDesc{ID: i, Solo: i == 3}))
+	}
+	solo := level(t, 300*time.Millisecond, 300*time.Millisecond)
+	if solo < -70 || solo > all-12 {
+		t.Fatalf("one track soloed: master %.1f dB, want audible and well below all 8 (%.1f)", solo, all)
+	}
+
+	must(t, eng.SetTrack(TrackDesc{ID: 3, Solo: true, GainDB: -100}))
+	if faded := level(t, 300*time.Millisecond, 300*time.Millisecond); faded > -90 {
+		t.Fatalf("soloed track faded out: master %.1f dB, want silence", faded)
+	}
+
+	must(t, eng.SetMasterGainDB(-100))
+	must(t, eng.SetTrack(TrackDesc{ID: 3}))
+	if m := level(t, 200*time.Millisecond, 200*time.Millisecond); m > -90 {
+		t.Fatalf("master at -100 dB: %.1f dB, want silence (master meter is post-fader)", m)
+	}
+
+	if x := xruns(t); x != x0 {
+		t.Fatalf("xruns while editing during playback: %d → %d", x0, x)
+	}
+}
+
+// Acceptance (iss-3wa2kx7): a moved clip plays at its new time.
+func TestMovedClipPlaysAtNewTime(t *testing.T) {
+	tone := writeTone(t, "blip.wav", 1, 330, 0.5)
+	silence := writeTone(t, "silence.wav", 4, 330, 0) // sets the edit length
+	err := eng.BuildEdit(EditDesc{
+		TempoBPM: 120, TimeSigNum: 4, TimeSigDen: 4, MasterGainDB: testMasterDB,
+		Tracks: []TrackDesc{{ID: 1}, {ID: 2}},
+		Clips: []ClipDesc{
+			{ID: 10, TrackID: 1, Path: tone, StartSec: 2, LengthSec: 1},
+			{ID: 11, TrackID: 2, Path: silence, LengthSec: 4},
+		},
+	})
+	must(t, err)
+
+	playFromZero := func() []sample {
+		must(t, eng.SetPosition(0))
+		must(t, eng.Play())
+		s := record(t, 3200*time.Millisecond)
+		must(t, eng.Stop())
+		return s
+	}
+
+	s := playFromZero()
+	check := func(what string, from, to float64, wantLoud bool) {
+		t.Helper()
+		p, n := loudest(s, from, to)
+		if n < 3 {
+			t.Fatalf("%s: only %d samples in [%.1f, %.1f]", what, n, from, to)
+		}
+		if wantLoud && p < -60 || !wantLoud && p > -90 {
+			t.Fatalf("%s: peak %.1f dB in [%.1f, %.1f], want loud=%v", what, p, from, to, wantLoud)
+		}
+	}
+	check("clip at 2 s, before it", 0.2, 1.8, false)
+	check("clip at 2 s, during it", 2.2, 2.8, true)
+
+	// Move it earlier, and onto the other track.
+	must(t, eng.SetClip(ClipDesc{ID: 10, TrackID: 2, StartSec: 0.5, LengthSec: 1}))
+	time.Sleep(200 * time.Millisecond)
+	s = playFromZero()
+	check("clip moved to 0.5 s, during it", 0.7, 1.3, true)
+	check("clip moved to 0.5 s, after it", 1.7, 2.9, false)
+
+	// Trim: keep only the last half of the source, starting at 2 s.
+	must(t, eng.SetClip(ClipDesc{ID: 10, TrackID: 2, StartSec: 2, OffsetSec: 0.5, LengthSec: 0.5}))
+	time.Sleep(200 * time.Millisecond)
+	s = playFromZero()
+	check("trimmed clip, before it", 0.2, 1.8, false)
+	check("trimmed clip, during it", 2.1, 2.4, true)
+	check("trimmed clip, after it", 2.7, 2.9, false)
+}
+
+func TestIncrementalTracksAndClips(t *testing.T) {
+	tone := writeTone(t, "inc.wav", 2, 440, 0.25)
+	must(t, eng.BuildEdit(EditDesc{TempoBPM: 100, TimeSigNum: 3, TimeSigDen: 4, MasterGainDB: testMasterDB}))
+	must(t, eng.SetLoopRange(0, 2))
+	must(t, eng.SetLooping(true))
+	must(t, eng.Play())
+	defer eng.Stop()
+	time.Sleep(300 * time.Millisecond)
+	x0 := xruns(t)
+
+	must(t, eng.AddTrack(TrackDesc{ID: 7}, -1))
+	must(t, eng.AddTrack(TrackDesc{ID: 8}, 0))
+	must(t, eng.AddTrack(TrackDesc{ID: 9}, 1))
+	must(t, eng.MoveTrack(8, 2))
+	must(t, eng.MoveTrack(7, 0))
+	must(t, eng.SetTempo(140, 4, 4))
+
+	must(t, eng.AddClip(ClipDesc{ID: 70, TrackID: 9, Path: tone, LengthSec: 2}))
+	if p := level(t, 400*time.Millisecond, 300*time.Millisecond); p < -60 {
+		t.Fatalf("clip added during playback: master %.1f dB, want audible", p)
+	}
+	must(t, eng.RemoveClip(70))
+	if p := level(t, 300*time.Millisecond, 300*time.Millisecond); p > -90 {
+		t.Fatalf("clip removed: master %.1f dB, want silence", p)
+	}
+
+	must(t, eng.AddClip(ClipDesc{ID: 71, TrackID: 8, Path: tone, LengthSec: 2}))
+	must(t, eng.RemoveTrack(8)) // takes its clip with it
+	if p := level(t, 300*time.Millisecond, 300*time.Millisecond); p > -90 {
+		t.Fatalf("track removed: master %.1f dB, want silence", p)
+	}
+
+	// Bad IDs and arguments are rejected, not crashed on.
+	for name, err := range map[string]error{
+		"duplicate track":       eng.AddTrack(TrackDesc{ID: 7}, -1),
+		"remove unknown track":  eng.RemoveTrack(999),
+		"move unknown track":    eng.MoveTrack(999, 0),
+		"set unknown track":     eng.SetTrack(TrackDesc{ID: 999}),
+		"clip on unknown track": eng.AddClip(ClipDesc{ID: 72, TrackID: 999, Path: tone, LengthSec: 1}),
+		"clip of removed track": eng.RemoveClip(71),
+		"zero-length clip":      eng.AddClip(ClipDesc{ID: 73, TrackID: 7, Path: tone}),
+		"set unknown clip":      eng.SetClip(ClipDesc{ID: 999, TrackID: 7, LengthSec: 1}),
+		"empty loop range":      eng.SetLoopRange(1, 1),
+	} {
+		if !errors.Is(err, ErrBadArg) {
+			t.Errorf("%s: got %v, want ErrBadArg", name, err)
+		}
+	}
+	if err := eng.AddClip(ClipDesc{ID: 74, TrackID: 7, Path: "/nonexistent.wav", LengthSec: 1}); err == nil {
+		t.Error("clip from a missing file: want error")
+	}
+
+	if x := xruns(t); x != x0 {
+		t.Fatalf("xruns while editing during playback: %d → %d", x0, x)
+	}
+}
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}

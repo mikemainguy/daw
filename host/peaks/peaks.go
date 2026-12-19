@@ -30,24 +30,30 @@ type Service struct {
 
 	mu    sync.Mutex
 	cache map[int]*mipmap
-	clips map[int]engine.ClipInfo
+	clips map[int]source
+}
+
+type source struct {
+	path string
+	info engine.AudioInfo
 }
 
 func NewService(eng *engine.Engine) *Service {
-	return &Service{eng: eng, cache: map[int]*mipmap{}, clips: map[int]engine.ClipInfo{}}
+	return &Service{eng: eng, cache: map[int]*mipmap{}, clips: map[int]source{}}
 }
 
-// Register makes a loaded clip available; peaks are computed lazily.
-func (s *Service) Register(info engine.ClipInfo) {
+// Register makes a source file available under id; peaks are computed lazily.
+func (s *Service) Register(id int, path string, info engine.AudioInfo) {
 	s.mu.Lock()
-	s.clips[info.ClipID] = info
+	s.clips[id] = source{path, info}
+	delete(s.cache, id)
 	s.mu.Unlock()
 }
 
 func (s *Service) get(clipID int) (*mipmap, error) {
 	s.mu.Lock()
 	mm, ok := s.cache[clipID]
-	info, known := s.clips[clipID]
+	src, known := s.clips[clipID]
 	s.mu.Unlock()
 	if ok {
 		return mm, nil
@@ -56,11 +62,12 @@ func (s *Service) get(clipID int) (*mipmap, error) {
 		return nil, errors.New("unknown clip")
 	}
 
+	info := src.info
 	bins := int(info.NumFrames/BaseSamplesPerBin) + 1
 	if bins > maxBaseBins {
 		bins = maxBaseBins
 	}
-	base, nch, err := s.eng.Peaks(clipID, BaseSamplesPerBin, bins)
+	base, nch, err := s.eng.Peaks(src.path, BaseSamplesPerBin, bins)
 	if err != nil {
 		return nil, err
 	}

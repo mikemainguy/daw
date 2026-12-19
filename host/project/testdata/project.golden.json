@@ -1,0 +1,63 @@
+{
+  "schemaVersion": 1,
+  "name": "Demo Song",
+  "tempoBpm": 96.5,
+  "timeSig": {
+    "num": 6,
+    "den": 8
+  },
+  "master": {
+    "gainDb": -3
+  },
+  "tracks": [
+    {
+      "id": 1,
+      "name": "Drums",
+      "color": "#e0a030",
+      "gainDb": -2.5,
+      "pan": -0.25,
+      "mute": false,
+      "solo": false,
+      "clips": [
+        {
+          "id": 3,
+          "name": "Beat",
+          "source": "audio/beat.wav",
+          "start": 0,
+          "offset": 0,
+          "length": 8,
+          "gainDb": 0
+        },
+        {
+          "id": 4,
+          "name": "Beat",
+          "source": "audio/beat.wav",
+          "start": 8,
+          "offset": 1.5,
+          "length": 4,
+          "gainDb": -6
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "name": "Bass",
+      "gainDb": 0,
+      "pan": 0.5,
+      "mute": true,
+      "solo": true,
+      "clips": [
+        {
+          "id": 5,
+          "name": "Riff",
+          "source": "audio/riff.wav",
+          "start": 2.25,
+          "offset": 0.125,
+          "length": 3.75,
+          "gainDb": 3
+        }
+      ]
+    }
+  ],
+  "nextId": 6
+}

@@ -4,14 +4,16 @@
  * Rules:
  *  - Opaque handles, PODs and error codes only. No C++ types, no exceptions cross.
  *  - Nothing here ever calls back into Go. Go polls (principle pri-0f6tvp1).
+ *  - Go owns the project model and chooses every track/clip ID; the engine's Edit
+ *    is a projection of that model (decision on que-4tx1vpn). IDs are opaque int64s.
  *
  * Threading:
- *  - engine_init / engine_run_loop must be called on the process main thread
+ *  - engine_create / engine_run_loop must be called on the process main thread
  *    (macOS: JUCE's message thread is the Cocoa main run loop).
- *  - Command functions (load/play/stop/...) may be called from any thread; they
- *    are marshalled to the message thread and block until done.
- *  - engine_get_meters / engine_get_peaks may be called from any non-audio thread
- *    and never touch the message thread.
+ *  - Command functions may be called from any thread; they are marshalled to the
+ *    message thread and block until done.
+ *  - engine_get_meters / engine_get_peaks / engine_audio_file_info may be called from
+ *    any non-audio thread and never touch the message thread.
  */
 #ifndef ENGINE_C_API_H
 #define ENGINE_C_API_H
@@ -29,25 +31,56 @@ enum engine_status {
     ENGINE_OK = 0,
     ENGINE_ERR = -1,          /* see engine_last_error() */
     ENGINE_ERR_NO_EDIT = -2,
-    ENGINE_ERR_BAD_ARG = -3,
+    ENGINE_ERR_BAD_ARG = -3,  /* includes unknown track/clip IDs */
     ENGINE_ERR_BUSY = -4      /* meters: state is being swapped, try next tick */
 };
 
 typedef struct engine engine_t;
 
 typedef struct {
-    int32_t clip_id;
     double  length_sec;
     double  sample_rate;
     int32_t num_channels;
     int64_t num_frames;
-} engine_clip_info_t;
+} engine_audio_info_t;
+
+/* Mixer state of one audio track. */
+typedef struct {
+    int64_t id;
+    float   gain_db;
+    float   pan;          /* -1 (left) .. +1 (right) */
+    int32_t mute;
+    int32_t solo;
+} engine_track_desc_t;
+
+/* An audio clip: [offset_sec, offset_sec + length_sec) of the source file, placed at start_sec. */
+typedef struct {
+    int64_t     id;
+    int64_t     track_id;
+    const char* path;     /* absolute path; ignored by engine_clip_set */
+    double      start_sec;
+    double      offset_sec;
+    double      length_sec;
+    float       gain_db;
+} engine_clip_desc_t;
+
+/* A whole project, for engine_build_edit. Tracks are in display order. */
+typedef struct {
+    double  tempo_bpm;
+    int32_t time_sig_num;
+    int32_t time_sig_den;
+    float   master_gain_db;
+    const engine_track_desc_t* tracks;
+    int32_t num_tracks;
+    const engine_clip_desc_t* clips;
+    int32_t num_clips;
+} engine_edit_desc_t;
 
 typedef struct {
     double  position_sec;        /* audible timeline position */
     int32_t playing;
     int32_t num_channels;        /* valid entries in peak_db */
-    float   peak_db[ENGINE_MAX_METER_CHANNELS];  /* master peak since last poll */
+    float   peak_db[ENGINE_MAX_METER_CHANNELS];  /* master peak (post-fader) since last poll */
     int32_t xruns;               /* device overload count since device opened */
     float   cpu;                 /* 0..1 audio thread load */
     double  device_sample_rate;
@@ -63,24 +96,46 @@ void        engine_run_loop(void);          /* blocks until engine_quit_loop() *
 void        engine_quit_loop(void);         /* any thread */
 const char* engine_last_error(engine_t*);   /* valid until next call on this handle */
 
-/* Commands (any thread, marshalled to the message thread). */
-int engine_load_file(engine_t*, const char* path, engine_clip_info_t* out);
+/* Device (any thread, marshalled). 0 keeps the current value; the device reports
+ * what it actually granted via meters. */
+int engine_configure_device(engine_t*, int32_t buffer_size, double sample_rate);
+int engine_device_name(engine_t*, char* out, int32_t out_len);
+
+/* Edit structure (any thread, marshalled). engine_build_edit replaces the current
+ * Edit with one built from the description, in a single message-thread call. */
+int engine_build_edit(engine_t*, const engine_edit_desc_t*);
+int engine_set_tempo(engine_t*, double bpm, int32_t time_sig_num, int32_t time_sig_den);
+int engine_set_master_gain_db(engine_t*, float db);
+
+/* index: position among audio tracks; < 0 or past the end appends. */
+int engine_track_add(engine_t*, const engine_track_desc_t*, int32_t index);
+int engine_track_remove(engine_t*, int64_t track_id);
+int engine_track_move(engine_t*, int64_t track_id, int32_t index);
+int engine_track_set(engine_t*, const engine_track_desc_t*);   /* gain/pan/mute/solo */
+
+int engine_clip_add(engine_t*, const engine_clip_desc_t*);
+int engine_clip_set(engine_t*, const engine_clip_desc_t*);     /* move (incl. to another track), trim, gain */
+int engine_clip_remove(engine_t*, int64_t clip_id);
+
+/* Transport (any thread, marshalled). */
 int engine_play(engine_t*);
 int engine_stop(engine_t*);
 int engine_set_position(engine_t*, double seconds);
 int engine_set_looping(engine_t*, int32_t looping);
-int engine_set_master_gain_db(engine_t*, float db);
-int engine_device_name(engine_t*, char* out, int32_t out_len);
-/* 0 keeps the current value. The device reports what it actually granted via meters. */
-int engine_configure_device(engine_t*, int32_t buffer_size, double sample_rate);
+int engine_set_loop_range(engine_t*, double start_sec, double end_sec);
 
-/* Polling (any non-audio thread; never blocks on the message thread). */
+/* Polling (any non-audio thread; never blocks on the message thread).
+ * Master peaks come from a lock-free tap: the audio thread only does atomic
+ * max-updates, this call atomically takes-and-clears (pri-0f6tvp1). */
 int engine_get_meters(engine_t*, engine_meters_t* out);
 
-/* Waveform: min/max pairs per bin, interleaved per channel:
- * out[(bin * num_channels + ch) * 2 + {0:min,1:max}].
+/* Audio files (any non-audio thread). */
+int engine_audio_file_info(engine_t*, const char* path, engine_audio_info_t* out);
+
+/* Waveform of a source file: min/max pairs per bin, interleaved per channel:
+ * out[(bin * num_channels + ch) * 2 + {0:min,1:max}], at most 2 channels.
  * Returns number of bins written (>=0) or an error. */
-int engine_get_peaks(engine_t*, int32_t clip_id, int32_t samples_per_bin,
+int engine_get_peaks(engine_t*, const char* path, int32_t samples_per_bin,
                      float* out, int32_t max_bins, int32_t* out_num_channels);
 
 #ifdef __cplusplus

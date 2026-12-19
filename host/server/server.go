@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"log"
 	"net/http"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"sync"
@@ -25,14 +26,21 @@ import (
 //go:embed all:dist
 var distFS embed.FS
 
+// ClipInfo describes the loaded file to the spike UI (shape kept from the spike;
+// replaced by the project snapshot in the edit-protocol work).
+type ClipInfo struct {
+	ClipID int `json:"clipId"`
+	engine.AudioInfo
+}
+
 // State is the authoritative session snapshot sent to every client.
 type State struct {
-	Device  string           `json:"device"`
-	Clip    *engine.ClipInfo `json:"clip,omitempty"`
-	Path    string           `json:"path,omitempty"`
-	GainDB  float32          `json:"gainDb"`
-	Looping bool             `json:"looping"`
-	Error   string           `json:"error,omitempty"`
+	Device  string    `json:"device"`
+	Clip    *ClipInfo `json:"clip,omitempty"`
+	Path    string    `json:"path,omitempty"`
+	GainDB  float32   `json:"gainDb"`
+	Looping bool      `json:"looping"`
+	Error   string    `json:"error,omitempty"`
 }
 
 type Server struct {
@@ -40,9 +48,10 @@ type Server struct {
 	poller *meters.Poller
 	peaks  *peaks.Service
 
-	mu      sync.Mutex
-	state   State
-	clients map[chan []byte]struct{}
+	mu         sync.Mutex
+	state      State
+	clients    map[chan []byte]struct{}
+	nextClipID int
 
 	latMu      sync.Mutex
 	meterLatMs []float64 // recent client-reported frame→paint latencies
@@ -61,21 +70,53 @@ func (s *Server) SetDevice(name string) {
 	s.broadcastState()
 }
 
-// Load loads a file into the engine and publishes the new state.
+// Load replaces the session with a one-track edit playing path on a loop, and
+// publishes the new state.
 func (s *Server) Load(path string) error {
-	info, err := s.eng.LoadFile(path)
-	s.mu.Lock()
+	err := s.load(path)
 	if err != nil {
+		s.mu.Lock()
 		s.state.Error = err.Error()
-	} else {
-		s.peaks.Register(info)
-		s.state.Clip, s.state.Path, s.state.Error = &info, path, ""
-		s.state.Looping = true
-		_ = s.eng.SetMasterGainDB(s.state.GainDB)
+		s.mu.Unlock()
 	}
-	s.mu.Unlock()
 	s.broadcastState()
 	return err
+}
+
+func (s *Server) load(path string) error {
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
+	}
+	info, err := s.eng.AudioFileInfo(path)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	gain := s.state.GainDB
+	s.mu.Unlock()
+	err = s.eng.BuildEdit(engine.EditDesc{
+		TempoBPM: 120, TimeSigNum: 4, TimeSigDen: 4, MasterGainDB: gain,
+		Tracks: []engine.TrackDesc{{ID: 1}},
+		Clips:  []engine.ClipDesc{{ID: 1, TrackID: 1, Path: path, LengthSec: info.LengthSec}},
+	})
+	if err != nil {
+		return err
+	}
+	if err := s.eng.SetLoopRange(0, info.LengthSec); err != nil {
+		return err
+	}
+	if err := s.eng.SetLooping(true); err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	s.nextClipID++
+	clip := &ClipInfo{ClipID: s.nextClipID, AudioInfo: info}
+	s.peaks.Register(clip.ClipID, path, info)
+	s.state.Clip, s.state.Path, s.state.Error = clip, path, ""
+	s.state.Looping = true
+	s.mu.Unlock()
+	return nil
 }
 
 func (s *Server) Handler() http.Handler {

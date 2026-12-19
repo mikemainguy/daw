@@ -31,12 +31,42 @@ var (
 
 type Engine struct{ h *C.engine_t }
 
-type ClipInfo struct {
-	ClipID      int     `json:"clipId"`
+// AudioInfo describes a source audio file.
+type AudioInfo struct {
 	LengthSec   float64 `json:"lengthSec"`
 	SampleRate  float64 `json:"sampleRate"`
 	NumChannels int     `json:"numChannels"`
 	NumFrames   int64   `json:"numFrames"`
+}
+
+// TrackDesc is the mixer state of one audio track. IDs are chosen by Go.
+type TrackDesc struct {
+	ID     int64
+	GainDB float32
+	Pan    float32 // -1..+1
+	Mute   bool
+	Solo   bool
+}
+
+// ClipDesc places [OffsetSec, OffsetSec+LengthSec) of Path at StartSec on a track.
+type ClipDesc struct {
+	ID        int64
+	TrackID   int64
+	Path      string // absolute; ignored by SetClip
+	StartSec  float64
+	OffsetSec float64
+	LengthSec float64
+	GainDB    float32
+}
+
+// EditDesc is a whole project, for BuildEdit. Tracks are in display order.
+type EditDesc struct {
+	TempoBPM     float64
+	TimeSigNum   int
+	TimeSigDen   int
+	MasterGainDB float32
+	Tracks       []TrackDesc
+	Clips        []ClipDesc
 }
 
 type Meters struct {
@@ -85,15 +115,114 @@ func (e *Engine) err(rc C.int) error {
 	}
 }
 
-func (e *Engine) LoadFile(path string) (ClipInfo, error) {
+func cbool(b bool) C.int32_t {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func ctrack(t TrackDesc) C.engine_track_desc_t {
+	return C.engine_track_desc_t{
+		id: C.int64_t(t.ID), gain_db: C.float(t.GainDB), pan: C.float(t.Pan),
+		mute: cbool(t.Mute), solo: cbool(t.Solo),
+	}
+}
+
+// cclip converts c; path must stay alive (and be freed by the caller) while the C struct is used.
+func cclip(c ClipDesc, path *C.char) C.engine_clip_desc_t {
+	return C.engine_clip_desc_t{
+		id: C.int64_t(c.ID), track_id: C.int64_t(c.TrackID), path: path,
+		start_sec: C.double(c.StartSec), offset_sec: C.double(c.OffsetSec),
+		length_sec: C.double(c.LengthSec), gain_db: C.float(c.GainDB),
+	}
+}
+
+// BuildEdit replaces the engine's Edit with one built from d, in one call.
+// Transport stops; looping is reset to off.
+func (e *Engine) BuildEdit(d EditDesc) error {
+	// C memory throughout: cgo forbids passing Go memory that contains Go pointers.
+	var tracks *C.engine_track_desc_t
+	if n := len(d.Tracks); n > 0 {
+		tracks = (*C.engine_track_desc_t)(C.calloc(C.size_t(n), C.sizeof_engine_track_desc_t))
+		defer C.free(unsafe.Pointer(tracks))
+		ts := unsafe.Slice(tracks, n)
+		for i, t := range d.Tracks {
+			ts[i] = ctrack(t)
+		}
+	}
+	var clips *C.engine_clip_desc_t
+	if n := len(d.Clips); n > 0 {
+		clips = (*C.engine_clip_desc_t)(C.calloc(C.size_t(n), C.sizeof_engine_clip_desc_t))
+		defer C.free(unsafe.Pointer(clips))
+		cs := unsafe.Slice(clips, n)
+		for i, c := range d.Clips {
+			p := C.CString(c.Path)
+			defer C.free(unsafe.Pointer(p))
+			cs[i] = cclip(c, p)
+		}
+	}
+	desc := (*C.engine_edit_desc_t)(C.calloc(1, C.sizeof_engine_edit_desc_t))
+	defer C.free(unsafe.Pointer(desc))
+	*desc = C.engine_edit_desc_t{
+		tempo_bpm: C.double(d.TempoBPM), time_sig_num: C.int32_t(d.TimeSigNum),
+		time_sig_den: C.int32_t(d.TimeSigDen), master_gain_db: C.float(d.MasterGainDB),
+		tracks: tracks, num_tracks: C.int32_t(len(d.Tracks)),
+		clips: clips, num_clips: C.int32_t(len(d.Clips)),
+	}
+	return e.err(C.engine_build_edit(e.h, desc))
+}
+
+func (e *Engine) SetTempo(bpm float64, num, den int) error {
+	return e.err(C.engine_set_tempo(e.h, C.double(bpm), C.int32_t(num), C.int32_t(den)))
+}
+
+// AddTrack inserts a track at index among audio tracks (<0 or past the end appends).
+func (e *Engine) AddTrack(t TrackDesc, index int) error {
+	ct := ctrack(t)
+	return e.err(C.engine_track_add(e.h, &ct, C.int32_t(index)))
+}
+
+func (e *Engine) RemoveTrack(id int64) error { return e.err(C.engine_track_remove(e.h, C.int64_t(id))) }
+
+func (e *Engine) MoveTrack(id int64, index int) error {
+	return e.err(C.engine_track_move(e.h, C.int64_t(id), C.int32_t(index)))
+}
+
+// SetTrack applies gain/pan/mute/solo.
+func (e *Engine) SetTrack(t TrackDesc) error {
+	ct := ctrack(t)
+	return e.err(C.engine_track_set(e.h, &ct))
+}
+
+func (e *Engine) AddClip(c ClipDesc) error {
+	p := C.CString(c.Path)
+	defer C.free(unsafe.Pointer(p))
+	cc := cclip(c, p)
+	return e.err(C.engine_clip_add(e.h, &cc))
+}
+
+// SetClip moves (possibly to another track), trims and re-gains a clip. Path is ignored.
+func (e *Engine) SetClip(c ClipDesc) error {
+	cc := cclip(c, nil)
+	return e.err(C.engine_clip_set(e.h, &cc))
+}
+
+func (e *Engine) RemoveClip(id int64) error { return e.err(C.engine_clip_remove(e.h, C.int64_t(id))) }
+
+func (e *Engine) SetLoopRange(startSec, endSec float64) error {
+	return e.err(C.engine_set_loop_range(e.h, C.double(startSec), C.double(endSec)))
+}
+
+// AudioFileInfo reads a file's header. Safe from any goroutine; does not touch the message thread.
+func (e *Engine) AudioFileInfo(path string) (AudioInfo, error) {
 	cpath := C.CString(path)
 	defer C.free(unsafe.Pointer(cpath))
-	var info C.engine_clip_info_t
-	if err := e.err(C.engine_load_file(e.h, cpath, &info)); err != nil {
-		return ClipInfo{}, err
+	var info C.engine_audio_info_t
+	if err := e.err(C.engine_audio_file_info(e.h, cpath, &info)); err != nil {
+		return AudioInfo{}, err
 	}
-	return ClipInfo{
-		ClipID:      int(info.clip_id),
+	return AudioInfo{
 		LengthSec:   float64(info.length_sec),
 		SampleRate:  float64(info.sample_rate),
 		NumChannels: int(info.num_channels),
@@ -101,9 +230,11 @@ func (e *Engine) LoadFile(path string) (ClipInfo, error) {
 	}, nil
 }
 
-func (e *Engine) Play() error                  { return e.err(C.engine_play(e.h)) }
-func (e *Engine) Stop() error                  { return e.err(C.engine_stop(e.h)) }
-func (e *Engine) SetPosition(sec float64) error { return e.err(C.engine_set_position(e.h, C.double(sec))) }
+func (e *Engine) Play() error { return e.err(C.engine_play(e.h)) }
+func (e *Engine) Stop() error { return e.err(C.engine_stop(e.h)) }
+func (e *Engine) SetPosition(sec float64) error {
+	return e.err(C.engine_set_position(e.h, C.double(sec)))
+}
 func (e *Engine) SetMasterGainDB(db float32) error {
 	return e.err(C.engine_set_master_gain_db(e.h, C.float(db)))
 }
@@ -153,10 +284,12 @@ func (e *Engine) ReadMeters(m *Meters) error {
 }
 
 // Peaks returns interleaved min/max pairs: [(bin*ch + c)*2 + {0,1}].
-func (e *Engine) Peaks(clipID, samplesPerBin, maxBins int) (data []float32, numChannels int, err error) {
+func (e *Engine) Peaks(path string, samplesPerBin, maxBins int) (data []float32, numChannels int, err error) {
+	cpath := C.CString(path)
+	defer C.free(unsafe.Pointer(cpath))
 	buf := make([]float32, maxBins*2*2) // up to 2 channels
 	var nch C.int32_t
-	rc := C.engine_get_peaks(e.h, C.int32_t(clipID), C.int32_t(samplesPerBin),
+	rc := C.engine_get_peaks(e.h, cpath, C.int32_t(samplesPerBin),
 		(*C.float)(unsafe.Pointer(&buf[0])), C.int32_t(maxBins), &nch)
 	if rc < 0 {
 		return nil, 0, e.err(rc)
