@@ -37,7 +37,7 @@ export function AudioSettings({ state, project, onClose }: Props) {
             <span className="muted">Output</span> {cur.output || "—"} <span className="muted">({cur.outputChannels} ch)</span>
           </div>
           <div>
-            <span className="muted">Input</span> {cur.input || "none"}
+            <span className="muted">Input</span> {[cur.input, ...(cur.extraInputs ?? [])].filter(Boolean).join(" + ") || "none"}
             {cur.input && <span className="muted"> ({cur.inputChannels} ch)</span>}
           </div>
           <div>

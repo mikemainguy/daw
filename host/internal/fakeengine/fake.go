@@ -411,6 +411,18 @@ func (f *Engine) OpenDevice(d engine.DeviceSetup) error {
 	if f.broken[out] {
 		return errors.New(out + " failed to open")
 	}
+	var extra []string
+	for _, x := range d.ExtraInputs {
+		if !slices.Contains(t.Inputs, x) {
+			return errors.New("no input " + x)
+		}
+		if f.broken[x] {
+			return errors.New("could not create the input aggregate")
+		}
+		if x != in && !slices.Contains(extra, x) {
+			extra = append(extra, x)
+		}
+	}
 	sr, bs := d.SampleRate, d.BufferSize
 	if sr == 0 {
 		sr = 48000
@@ -418,7 +430,7 @@ func (f *Engine) OpenDevice(d engine.DeviceSetup) error {
 	if bs == 0 {
 		bs = 512
 	}
-	f.current = engine.DeviceInfo{Type: t.Type, Input: in, Output: out, SampleRate: sr, BufferSize: bs, OutputChannels: 2}
+	f.current = engine.DeviceInfo{Type: t.Type, Input: in, ExtraInputs: extra, Output: out, SampleRate: sr, BufferSize: bs, OutputChannels: 2}
 	f.opens++
 	return nil
 }

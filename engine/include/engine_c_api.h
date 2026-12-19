@@ -119,17 +119,25 @@ int engine_device_name(engine_t*, char* out, int32_t out_len);
    engine_list_devices rescans and writes
      [{"type":"CoreAudio","inputs":[..],"outputs":[..],"defaultInput":"..","defaultOutput":".."}, ..]
    engine_current_device writes
-     {"type","input","output","sampleRate","bufferSize","inputChannels","outputChannels",
-      "sampleRates":[..],"bufferSizes":[..]}   ("" names when nothing is open)
+     {"type","input","extraInputs":[..],"output","sampleRate","bufferSize","inputChannels",
+      "outputChannels","sampleRates":[..],"bufferSizes":[..]}   ("" names when nothing is open)
    engine_open_device opens a device; a NULL or empty type keeps the current type,
    a NULL or empty input/output name means that type's system default, and
-   input "none" opens no input. 0 sample_rate / buffer_size let the device choose. */
+   input "none" opens no input. 0 sample_rate / buffer_size let the device choose.
+
+   Several input devices (CoreAudio only): extra_inputs names more input devices to
+   record from alongside `input`. The engine builds a private aggregate of them
+   (iss-qtpdqnd); JUCE clocks it to the output with drift correction. Tracks still
+   name the real device and channel; the engine maps them into the aggregate. The
+   aggregate never appears in any list or in engine_current_device. */
 typedef struct {
     const char* type;
     const char* input;
     const char* output;
     double      sample_rate;
     int32_t     buffer_size;
+    const char* const* extra_inputs;   /* may be NULL when num_extra_inputs is 0 */
+    int32_t     num_extra_inputs;
 } engine_device_setup_t;
 
 int engine_list_devices(engine_t*, char* out, int32_t out_len);
@@ -162,8 +170,9 @@ int engine_clip_remove(engine_t*, int64_t clip_id);
    connected stays wanted and is applied when it appears. Wishes are dropped with
    their track and by engine_build_edit (a new Edit may reuse IDs): set them again after it.
 
-   engine_list_inputs writes
-     {"audio":{"device":"..","channels":["..",..]},"midi":["..",..]}
+   engine_list_inputs writes every connected input device, open or not:
+     {"audio":[{"device":"..","channels":["..",..],"open":true}, ..],"midi":["..",..]}
+   ("open": the device is open now, so its tracks can be ready)
    engine_input_status writes one entry per track with a wanted input:
      [{"trackId":1,"state":"ready"|"pending"|"unavailable","armed":true,"monitoring":false}, ..]
    "pending" means the device exists and is being set up; "unavailable" that it is not connected. */

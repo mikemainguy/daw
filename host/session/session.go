@@ -106,6 +106,9 @@ type Session struct {
 	listener Listener
 
 	audioHook func(*project.Audio)
+	// inputsHook gets the audio input devices the tracks name; inputDevs is the last list sent.
+	inputsHook func([]string)
+	inputDevs  []string
 
 	armed map[int64]bool
 	// The output is the computer's own speakers, where auto monitoring of audio
@@ -153,6 +156,46 @@ func (s *Session) SetAudioHook(h func(*project.Audio)) {
 		h(s.model.Audio)
 	}
 	s.mu.Unlock()
+}
+
+// SetInputsHook is called (with the session lock held) with the audio input
+// devices the project's tracks name, in track order, whenever that list changes.
+// The device manager opens them all (iss-qtpdqnd); it cannot fail the edit.
+func (s *Session) SetInputsHook(h func([]string)) {
+	s.mu.Lock()
+	s.inputsHook = h
+	s.inputDevs = nil
+	s.inputsChanged()
+	s.mu.Unlock()
+}
+
+// InputDevices lists the audio input devices the tracks name, once each, in track order.
+func InputDevices(p *project.Project) []string {
+	var out []string
+	if p == nil {
+		return out
+	}
+	for _, t := range p.Tracks {
+		if t.Input != nil && t.Input.Kind == project.InputAudio && !slices.Contains(out, t.Input.Device) {
+			out = append(out, t.Input.Device)
+		}
+	}
+	return out
+}
+
+func (s *Session) inputsChanged() {
+	if s.inputsHook == nil {
+		return
+	}
+	devs := InputDevices(s.model)
+	if s.inputDevs != nil && slices.Equal(devs, s.inputDevs) {
+		return
+	}
+	if devs == nil {
+		devs = []string{}
+	}
+	s.inputDevs = devs
+	s.inputsHook(slices.Clone(devs))
 }
 
 func (s *Session) audioChanged(a, b *project.Audio) {
@@ -309,6 +352,7 @@ func (s *Session) transition(next *project.Project) (*Patch, error) {
 	prev := s.model
 	s.model = next
 	s.audioChanged(prev.Audio, next.Audio)
+	s.inputsChanged()
 	s.pruneArmed()
 	return patch, nil
 }
@@ -379,6 +423,7 @@ func (s *Session) install(p *project.Project, dir string, untitled bool) error {
 	}
 	s.model, s.saved = p, p
 	s.audioChanged(prevAudio, p.Audio)
+	s.inputsChanged()
 	s.pruneArmed()
 	s.undo, s.redo, s.gesture = nil, nil, ""
 	s.refreshHistoryInfo()

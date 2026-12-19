@@ -438,8 +438,7 @@ func TestInputStatusPublished(t *testing.T) {
 	h := newHarness(t)
 	c := h.dial()
 	src := &fakeInputs{}
-	src.ins.Audio.Device = "Yeti"
-	src.ins.Audio.Channels = []string{"L", "R"}
+	src.ins.Audio = []engine.AudioInput{{Device: "Yeti", Channels: []string{"L", "R"}, Open: true}}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go h.srv.WatchInputs(ctx, src, 5*time.Millisecond)
@@ -447,8 +446,8 @@ func TestInputStatusPublished(t *testing.T) {
 	status := func() map[string]any { return c.status } // waitFor holds c.mu
 	c.waitFor(func() bool {
 		in, _ := status()["inputs"].(map[string]any)
-		a, _ := in["audio"].(map[string]any)
-		return a["device"] == "Yeti"
+		a, _ := in["audio"].([]any)
+		return len(a) == 1 && a[0].(map[string]any)["device"] == "Yeti"
 	}, "inputs in status")
 
 	src.mu.Lock()

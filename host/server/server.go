@@ -151,8 +151,13 @@ func (s *Server) pollInputs(src InputSource) {
 	if st == nil {
 		st = []engine.InputStatus{}
 	}
-	if ins.Audio.Channels == nil {
-		ins.Audio.Channels = []string{}
+	if ins.Audio == nil {
+		ins.Audio = []engine.AudioInput{}
+	}
+	for i := range ins.Audio {
+		if ins.Audio[i].Channels == nil {
+			ins.Audio[i].Channels = []string{}
+		}
 	}
 	if ins.MIDI == nil {
 		ins.MIDI = []string{}

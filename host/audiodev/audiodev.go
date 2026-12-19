@@ -104,6 +104,7 @@ type Manager struct {
 	mu       sync.Mutex
 	user     project.Audio
 	proj     *project.Audio
+	tracks   []string // input devices the tracks name
 	state    State
 	listener func(State)
 }
@@ -165,6 +166,19 @@ func (m *Manager) SetProject(a *project.Audio) error {
 	return m.applyLocked()
 }
 
+// SetTrackInputs gives the audio input devices the project's tracks record
+// from. They are opened alongside the chosen input (as one private aggregate,
+// clocked to the output), so tracks can use several devices at once.
+func (m *Manager) SetTrackInputs(devs []string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if slices.Equal(devs, m.tracks) {
+		return nil
+	}
+	m.tracks = slices.Clone(devs)
+	return m.applyLocked()
+}
+
 // Rescan refreshes the device list (e.g. after plugging something in) and, if
 // the open device is no longer what the layers ask for, reopens.
 func (m *Manager) Rescan() error {
@@ -181,6 +195,8 @@ func (m *Manager) applyLocked() error {
 	var warnings []string
 	want, w := resolve(avail, m.base, m.user, m.proj)
 	warnings = append(warnings, w...)
+	want, w = withTrackInputs(want, avail, m.tracks)
+	warnings = append(warnings, w...)
 
 	cur, _ := m.eng.CurrentDevice()
 	var openErr error
@@ -188,17 +204,23 @@ func (m *Manager) applyLocked() error {
 		openErr = m.eng.OpenDevice(want)
 		if openErr != nil {
 			warnings = append(warnings, fmt.Sprintf("could not open %s: %v", describe(want, avail), openErr))
-			// The user default alone, then the system default.
+			// Without the extra inputs, the user default alone, then the system default.
 			fallbacks := []engine.DeviceSetup{}
+			if len(want.ExtraInputs) > 0 {
+				d, _ := resolve(avail, m.base, m.user, m.proj)
+				fallbacks = append(fallbacks, d)
+			}
 			if m.proj != nil {
 				u, _ := resolve(avail, m.base, m.user, nil)
 				fallbacks = append(fallbacks, u)
 			}
 			fallbacks = append(fallbacks, engine.DeviceSetup{BufferSize: m.base.BufferSize})
+			tried := []engine.DeviceSetup{want}
 			for _, fb := range fallbacks {
-				if fb == want {
+				if slices.ContainsFunc(tried, func(t engine.DeviceSetup) bool { return sameSetup(t, fb) }) {
 					continue
 				}
+				tried = append(tried, fb)
 				if err := m.eng.OpenDevice(fb); err == nil {
 					warnings = append(warnings, "using "+describe(fb, avail)+" instead")
 					openErr = nil
@@ -271,6 +293,54 @@ func resolve(avail []engine.DeviceType, base, user project.Audio, proj *project.
 	return d, warnings
 }
 
+// withTrackInputs adds the tracks' input devices to a setup: those other than its
+// input become ExtraInputs. With no input chosen ("none"), the first becomes the
+// input. Devices that are not connected are skipped with a warning.
+func withTrackInputs(d engine.DeviceSetup, avail []engine.DeviceType, tracks []string) (engine.DeviceSetup, []string) {
+	if len(tracks) == 0 {
+		return d, nil
+	}
+	t := findType(avail, d.Type)
+	if t == nil && len(avail) > 0 {
+		t = &avail[0]
+	}
+	if t == nil {
+		return d, nil
+	}
+	in := d.Input
+	if in == "" {
+		in = t.DefaultInput
+	}
+	var warnings []string
+	for _, dev := range tracks {
+		switch {
+		case !slices.Contains(t.Inputs, dev):
+			warnings = append(warnings, fmt.Sprintf("a track records from %q, which is not connected", dev))
+		case in == engine.NoInput:
+			in, d.Input = dev, dev
+		case dev != in && !slices.Contains(d.ExtraInputs, dev):
+			d.ExtraInputs = append(d.ExtraInputs, dev)
+		}
+	}
+	if len(d.ExtraInputs) > 0 && t.Type != "CoreAudio" {
+		warnings = append(warnings, fmt.Sprintf("tracks record from several devices, which needs CoreAudio; only %s is open", describeInput(in)))
+		d.ExtraInputs = nil
+	}
+	return d, warnings
+}
+
+func describeInput(in string) string {
+	if in == "" || in == engine.NoInput {
+		return "no input"
+	}
+	return in
+}
+
+func sameSetup(a, b engine.DeviceSetup) bool {
+	return a.Type == b.Type && a.Input == b.Input && a.Output == b.Output &&
+		a.SampleRate == b.SampleRate && a.BufferSize == b.BufferSize && slices.Equal(a.ExtraInputs, b.ExtraInputs)
+}
+
 func findType(avail []engine.DeviceType, name string) *engine.DeviceType {
 	for i := range avail {
 		if avail[i].Type == name {
@@ -307,6 +377,7 @@ func satisfies(cur engine.DeviceInfo, d engine.DeviceSetup, avail []engine.Devic
 	}
 	c := concrete(d, avail, cur.Type)
 	return c.Type == cur.Type && c.Input == cur.Input && c.Output == cur.Output &&
+		sameSet(d.ExtraInputs, cur.ExtraInputs) &&
 		(d.SampleRate == 0 || d.SampleRate == cur.SampleRate) &&
 		(d.BufferSize == 0 || d.BufferSize == cur.BufferSize)
 }
@@ -320,7 +391,22 @@ func describe(d engine.DeviceSetup, avail []engine.DeviceType) string {
 	if c.Input != "" && c.Input != c.Output {
 		s += " with input " + c.Input
 	}
+	if len(d.ExtraInputs) > 0 {
+		s += " and " + strings.Join(d.ExtraInputs, ", ")
+	}
 	return s
+}
+
+func sameSet(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for _, x := range a {
+		if !slices.Contains(b, x) {
+			return false
+		}
+	}
+	return true
 }
 
 // IsBuiltInSpeakers reports whether an output device is the computer's own

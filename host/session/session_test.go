@@ -611,3 +611,25 @@ func must(t *testing.T, err error) {
 		t.Fatal(err)
 	}
 }
+
+// TestInputsHook: the device manager hears which audio devices the tracks record
+// from, once per change, through edits and undo (iss-qtpdqnd).
+func TestInputsHook(t *testing.T) {
+	s, _, _ := newSession(t)
+	var got [][]string
+	s.SetInputsHook(func(d []string) { got = append(got, d) })
+	a := apply(t, s, Command{Type: "addTrack"}).TrackID
+	b := apply(t, s, Command{Type: "addTrack"}).TrackID
+	yeti := project.Input{Kind: project.InputAudio, Device: "Yeti", Channels: 1}
+	mic := project.Input{Kind: project.InputAudio, Device: "Built-in Mic", Channels: 1}
+	keys := project.Input{Kind: project.InputMIDI, Device: "Keys"}
+	apply(t, s, Command{Type: "setTrackInput", TrackID: a, Input: &yeti})
+	apply(t, s, Command{Type: "setTrackInput", TrackID: b, Input: &mic})
+	apply(t, s, Command{Type: "setTrackInput", TrackID: b, Input: &keys})
+	apply(t, s, Command{Type: "undo"})
+	apply(t, s, Command{Type: "removeTrack", TrackID: a})
+	want := [][]string{{}, {"Yeti"}, {"Yeti", "Built-in Mic"}, {"Yeti"}, {"Yeti", "Built-in Mic"}, {"Built-in Mic"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("hook calls %q, want %q", got, want)
+	}
+}

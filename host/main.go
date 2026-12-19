@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 
@@ -89,13 +90,15 @@ func main() {
 		devices.SetListener(func(st audiodev.State) {
 			srv.SetAudioState(st)
 			sess.SetBuiltInOutput(audiodev.IsBuiltInSpeakers(st.Current.Output))
+			in := strings.Join(append([]string{st.Current.Input}, st.Current.ExtraInputs...), ", ")
 			log.Printf("audio device: %s: %s (in: %s) %.0f Hz / %d", st.Current.Type, st.Current.Output,
-				st.Current.Input, st.Current.SampleRate, st.Current.BufferSize)
+				in, st.Current.SampleRate, st.Current.BufferSize)
 			for _, w := range st.Warnings {
 				log.Printf("audio device: %s", w)
 			}
 		})
 		sess.SetAudioHook(func(a *project.Audio) { _ = devices.SetProject(a) })
+		sess.SetInputsHook(func(devs []string) { _ = devices.SetTrackInputs(devs) })
 		if *projectDir != "" {
 			if _, err := sess.Apply(session.Command{Type: "openProject", Path: *projectDir}); err != nil {
 				log.Printf("open %s: %v", *projectDir, err)

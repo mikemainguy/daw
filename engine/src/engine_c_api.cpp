@@ -11,6 +11,7 @@
 #include <tracktion_engine/tracktion_engine.h>
 
 #include "engine_c_api.h"
+#include "coreaudio_inputs.h"
 
 #include <algorithm>
 #include <array>
@@ -477,6 +478,49 @@ struct engine : private juce::Timer, private te::TransportControl::Listener
         return dm.getCurrentAudioDevice() != nullptr ? dm.getAudioDeviceSetup().inputDeviceName : juce::String();
     }
 
+    // The input devices that are open: our aggregate's members, or the one device.
+    juce::StringArray openInputDevices() const
+    {
+        const auto in = currentInputDeviceName();
+
+        if (in.isEmpty())
+            return {};
+
+        if (in != daw::coreaudio::aggregateName)
+            return { in };
+
+        juce::StringArray out;
+        for (auto& m : inputAggregate.members())
+            out.add (juce::String::fromUTF8 (m.c_str()));
+        return out;
+    }
+
+    // Where a device's channels start among the open device's input channels, and
+    // how many it has; nullopt when the device is not open.
+    std::optional<std::pair<int, int>> inputChannelsOf (const juce::String& device) const
+    {
+        const auto in = currentInputDeviceName();
+        auto* dev = tracktionEngine->getDeviceManager().deviceManager.getCurrentAudioDevice();
+
+        if (dev == nullptr || in.isEmpty() || device.isEmpty())
+            return std::nullopt;
+
+        if (in == daw::coreaudio::aggregateName)
+        {
+            const auto off = inputAggregate.offsetOf (device.toStdString());
+
+            if (off < 0)
+                return std::nullopt;
+
+            return std::make_pair (off, inputAggregate.channelsOf (device.toStdString()));
+        }
+
+        if (device != in)
+            return std::nullopt;
+
+        return std::make_pair (0, dev->getInputChannelNames().size());
+    }
+
     static std::pair<int, int> channelRange (te::WaveInputDevice& wi)
     {
         int lo = INT_MAX, n = 0;
@@ -496,16 +540,15 @@ struct engine : private juce::Timer, private te::TransportControl::Listener
 
         if (w.kind == ENGINE_INPUT_AUDIO)
         {
-            auto* dev = dm.deviceManager.getCurrentAudioDevice();
+            auto chans = inputChannelsOf (w.device);
 
-            if (dev == nullptr || w.device != currentInputDeviceName()
-                || w.first + w.count > dev->getInputChannelNames().size())
+            if (! chans || w.first + w.count > chans->second)
                 return nullptr;
 
             state = "pending";
 
             for (auto* wi : dm.getWaveInputDevices())
-                if (wi->isEnabled() && channelRange (*wi) == std::make_pair (w.first, w.count))
+                if (wi->isEnabled() && channelRange (*wi) == std::make_pair (chans->first + w.first, w.count))
                     return wi;
 
             return nullptr;
@@ -553,12 +596,12 @@ struct engine : private juce::Timer, private te::TransportControl::Listener
         const bool recording = recordPass || (edit != nullptr && edit->getTransport().isRecording());
 
         // 1. The wave input groups the tracks need on the open device.
-        const auto inName = currentInputDeviceName();
         std::vector<std::pair<uint32_t, uint32_t>> groups;
 
         for (auto& [id, w] : wantedInputs)
-            if (w.kind == ENGINE_INPUT_AUDIO && w.device == inName && track (id) != nullptr)
-                groups.emplace_back ((uint32_t) w.first, (uint32_t) w.count);
+            if (w.kind == ENGINE_INPUT_AUDIO && track (id) != nullptr)
+                if (auto chans = inputChannelsOf (w.device); chans && w.first + w.count <= chans->second)
+                    groups.emplace_back ((uint32_t) (chans->first + w.first), (uint32_t) w.count);
 
         std::sort (groups.begin(), groups.end());
         groups.erase (std::unique (groups.begin(), groups.end()), groups.end());
@@ -1009,6 +1052,7 @@ struct engine : private juce::Timer, private te::TransportControl::Listener
     PolledState polled;
     std::atomic<bool> wantPlaying { false };
 
+    daw::coreaudio::InputAggregate inputAggregate;   // message thread
     juce::AudioFormatManager formats;
     std::map<juce::String, te::AudioFileCache::Reader::Ptr> warmReaders;   // message thread
 
@@ -1444,22 +1488,39 @@ int engine_list_inputs (engine_t* e, char* out, int32_t out_len)
 
     return onMessageThread (e, [&]() -> int
     {
-        auto audio = new juce::DynamicObject();
-        audio->setProperty ("device", e->currentInputDeviceName());
-        juce::StringArray channels;
+        auto& dm = e->tracktionEngine->getDeviceManager().deviceManager;
+        const auto open = e->openInputDevices();
+        juce::Array<juce::var> audio;
+        auto add = [&] (const juce::String& name, const juce::StringArray& channels)
+        {
+            auto obj = new juce::DynamicObject();
+            obj->setProperty ("device", name);
+            obj->setProperty ("channels", toVar (channels));
+            obj->setProperty ("open", open.contains (name));
+            audio.add (juce::var (obj));
+        };
 
-        if (auto* dev = e->tracktionEngine->getDeviceManager().deviceManager.getCurrentAudioDevice())
-            if (e->currentInputDeviceName().isNotEmpty())
-                channels = dev->getInputChannelNames();
-
-        audio->setProperty ("channels", toVar (channels));
+        if (dm.getCurrentAudioDeviceType() == "CoreAudio")
+        {
+            for (auto& d : daw::coreaudio::listInputDevices())
+            {
+                juce::StringArray chans;
+                for (auto& c : d.channelNames)
+                    chans.add (juce::String::fromUTF8 (c.c_str()));
+                add (juce::String::fromUTF8 (d.name.c_str()), chans);
+            }
+        }
+        else if (auto* dev = dm.getCurrentAudioDevice(); dev != nullptr && e->currentInputDeviceName().isNotEmpty())
+        {
+            add (e->currentInputDeviceName(), dev->getInputChannelNames());
+        }
 
         juce::StringArray midi;
         for (auto& m : juce::MidiInput::getAvailableDevices())
             midi.addIfNotAlreadyThere (m.name);
 
         auto obj = new juce::DynamicObject();
-        obj->setProperty ("audio", juce::var (audio));
+        obj->setProperty ("audio", audio);
         obj->setProperty ("midi", toVar (midi));
         return writeJSON (e, juce::var (obj), out, out_len);
     });
@@ -1680,11 +1741,14 @@ int engine_list_devices (engine_t* e, char* out, int32_t out_len)
             type->scanForDevices();
             auto ins = type->getDeviceNames (true);
             auto outs = type->getDeviceNames (false);
+            auto defIn = ins[type->getDefaultDeviceIndex (true)];
+            ins.removeString (daw::coreaudio::aggregateName);
+            outs.removeString (daw::coreaudio::aggregateName);
             auto obj = new juce::DynamicObject();
             obj->setProperty ("type", type->getTypeName());
             obj->setProperty ("inputs", toVar (ins));
             obj->setProperty ("outputs", toVar (outs));
-            obj->setProperty ("defaultInput", ins[type->getDefaultDeviceIndex (true)]);
+            obj->setProperty ("defaultInput", defIn == daw::coreaudio::aggregateName ? ins[0] : defIn);
             obj->setProperty ("defaultOutput", outs[type->getDefaultDeviceIndex (false)]);
             types.add (juce::var (obj));
         }
@@ -1705,11 +1769,15 @@ int engine_current_device (engine_t* e, char* out, int32_t out_len)
         auto obj = new juce::DynamicObject();
         obj->setProperty ("type", dm.getCurrentAudioDeviceType());
         obj->setProperty ("input", "");
+        obj->setProperty ("extraInputs", juce::Array<juce::var>());
         obj->setProperty ("output", "");
 
         if (auto* dev = dm.getCurrentAudioDevice())
         {
-            obj->setProperty ("input", setup.inputDeviceName);
+            auto open = e->openInputDevices();
+            obj->setProperty ("input", open[0]);
+            open.remove (0);
+            obj->setProperty ("extraInputs", toVar (open));
             obj->setProperty ("output", setup.outputDeviceName);
             obj->setProperty ("sampleRate", dev->getCurrentSampleRate());
             obj->setProperty ("bufferSize", dev->getCurrentBufferSizeSamples());
@@ -1729,11 +1797,16 @@ int engine_current_device (engine_t* e, char* out, int32_t out_len)
 
 int engine_open_device (engine_t* e, const engine_device_setup_t* d)
 {
-    if (d == nullptr || d->sample_rate < 0 || d->buffer_size < 0)
+    if (d == nullptr || d->sample_rate < 0 || d->buffer_size < 0 || d->num_extra_inputs < 0
+        || (d->num_extra_inputs > 0 && d->extra_inputs == nullptr))
         return ENGINE_ERR_BAD_ARG;
 
     auto str = [] (const char* s) { return s != nullptr ? juce::String::fromUTF8 (s) : juce::String(); };
     auto typeName = str (d->type), inName = str (d->input), outName = str (d->output);
+    juce::StringArray extras;
+
+    for (int i = 0; i < d->num_extra_inputs; ++i)
+        extras.add (str (d->extra_inputs[i]));
 
     return onMessageThread (e, [&]() -> int
     {
@@ -1775,6 +1848,71 @@ int engine_open_device (engine_t* e, const engine_device_setup_t* d)
         if (! pick (inName, ins, true, in) || ! pick (outName, outs, false, outDev))
             return ENGINE_ERR;
 
+        // Several input devices: open a private aggregate of them as the input.
+        std::vector<std::string> members;
+        auto addMember = [&] (const juce::String& n)
+        {
+            if (n.isNotEmpty() && std::find (members.begin(), members.end(), n.toStdString()) == members.end())
+                members.push_back (n.toStdString());
+        };
+        addMember (in);
+
+        for (auto& x : extras)
+        {
+            if (! ins.contains (x) || x == daw::coreaudio::aggregateName)
+            {
+                e->setError (("no input device \"" + x + "\"").toStdString());
+                return ENGINE_ERR;
+            }
+            addMember (x);
+        }
+
+        const bool useAggregate = members.size() >= 2;
+
+        if (useAggregate && type->getTypeName() != "CoreAudio")
+        {
+            e->setError ("recording from several input devices needs CoreAudio");
+            return ENGINE_ERR;
+        }
+
+        if (useAggregate)
+        {
+            if (members != e->inputAggregate.members() || ! e->inputAggregate.exists())
+            {
+                // The open device may be the old aggregate: close it before it goes.
+                if (dm.getAudioDeviceSetup().inputDeviceName == daw::coreaudio::aggregateName)
+                    dm.closeAudioDevice();
+
+                std::string err;
+
+                if (! e->inputAggregate.build (members, err))
+                {
+                    e->setError (err);
+                    return ENGINE_ERR;
+                }
+
+                bool seen = false;
+
+                for (int i = 0; i < 100 && ! seen; ++i)
+                {
+                    type->scanForDevices();
+                    seen = type->getDeviceNames (true).contains (daw::coreaudio::aggregateName);
+
+                    if (! seen)
+                        juce::Thread::sleep (10);
+                }
+
+                if (! seen)
+                {
+                    e->inputAggregate.destroy();
+                    e->setError ("the input aggregate did not appear");
+                    return ENGINE_ERR;
+                }
+            }
+
+            in = daw::coreaudio::aggregateName;
+        }
+
         if (type->getTypeName() != dm.getCurrentAudioDeviceType())
             dm.setCurrentAudioDeviceType (type->getTypeName(), true);
 
@@ -1798,6 +1936,12 @@ int engine_open_device (engine_t* e, const engine_device_setup_t* d)
         {
             e->setError ("the device did not open");
             return ENGINE_ERR;
+        }
+
+        if (! useAggregate && e->inputAggregate.exists())
+        {
+            e->inputAggregate.destroy();
+            type->scanForDevices();
         }
 
         return ENGINE_OK;

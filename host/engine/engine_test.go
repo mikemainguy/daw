@@ -16,6 +16,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -507,6 +509,16 @@ func waitInput(t *testing.T, trackID int64, want string, timeout time.Duration) 
 	return last
 }
 
+// openAudio is the first open audio input device ("" Device when none).
+func openAudio(ins Inputs) AudioInput {
+	for _, a := range ins.Audio {
+		if a.Open {
+			return a
+		}
+	}
+	return AudioInput{}
+}
+
 func TestTrackInputs(t *testing.T) {
 	cur, err := eng.CurrentDevice()
 	must(t, err)
@@ -516,8 +528,9 @@ func TestTrackInputs(t *testing.T) {
 	}
 	ins, err := eng.Inputs()
 	must(t, err)
+	a := openAudio(ins)
 	t.Logf("inputs: %+v", ins)
-	if ins.Audio.Device == "" || len(ins.Audio.Channels) == 0 {
+	if a.Device == "" || len(a.Channels) == 0 {
 		t.Skip("no audio input device")
 	}
 	must(t, eng.BuildEdit(EditDesc{TempoBPM: 120, TimeSigNum: 4, TimeSigDen: 4, MasterGainDB: testMasterDB,
@@ -528,9 +541,9 @@ func TestTrackInputs(t *testing.T) {
 		t.Fatalf("arm without input: %v", err)
 	}
 	// Overlapping groups: channel 1 mono on track 1, and (if there is one) 1+2 on track 2.
-	must(t, eng.SetTrackInput(1, InputDesc{Kind: InputAudio, Device: ins.Audio.Device, NumChannels: 1, Monitor: MonitorOff}))
-	if len(ins.Audio.Channels) >= 2 {
-		must(t, eng.SetTrackInput(2, InputDesc{Kind: InputAudio, Device: ins.Audio.Device, NumChannels: 2, Monitor: MonitorOff}))
+	must(t, eng.SetTrackInput(1, InputDesc{Kind: InputAudio, Device: a.Device, NumChannels: 1, Monitor: MonitorOff}))
+	if len(a.Channels) >= 2 {
+		must(t, eng.SetTrackInput(2, InputDesc{Kind: InputAudio, Device: a.Device, NumChannels: 2, Monitor: MonitorOff}))
 		waitInput(t, 2, "ready", 3*time.Second)
 	}
 	waitInput(t, 1, "ready", 3*time.Second)
@@ -594,7 +607,8 @@ func TestRecordEightTracks(t *testing.T) {
 	}
 	ins, err := eng.Inputs()
 	must(t, err)
-	if ins.Audio.Device == "" || len(ins.Audio.Channels) == 0 {
+	a := openAudio(ins)
+	if a.Device == "" || len(a.Channels) == 0 {
 		t.Skip("no audio input device")
 	}
 	const n = 8
@@ -616,9 +630,9 @@ func TestRecordEightTracks(t *testing.T) {
 	// Mono channel 1, mono channel 2, stereo 1+2, repeated (stereo devices only get mono 1 and 1+2).
 	wantCh := map[int64]int{}
 	for i := int64(1); i <= n; i++ {
-		in := InputDesc{Kind: InputAudio, Device: ins.Audio.Device, NumChannels: 1, Monitor: MonitorOff}
+		in := InputDesc{Kind: InputAudio, Device: a.Device, NumChannels: 1, Monitor: MonitorOff}
 		switch {
-		case len(ins.Audio.Channels) < 2:
+		case len(a.Channels) < 2:
 		case i%3 == 2:
 			in.FirstChannel = 1
 		case i%3 == 0:
@@ -641,22 +655,7 @@ func TestRecordEightTracks(t *testing.T) {
 	must(t, eng.Stop())
 	xr := xruns(t) - xr0
 
-	var takes []Take
-	for deadline := time.Now().Add(5 * time.Second); ; {
-		st, err := eng.PollRecording()
-		must(t, err)
-		takes = append(takes, st.Takes...)
-		if !st.Recording {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("still recording 5 s after stop")
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if st, err := eng.PollRecording(); err != nil || len(st.Takes) != 0 {
-		t.Fatalf("takes reported twice: %+v %v", st, err)
-	}
+	takes := collectTakes(t)
 
 	if len(takes) != n {
 		t.Fatalf("got %d takes, want %d: %+v", len(takes), n, takes)
@@ -693,6 +692,192 @@ func TestRecordEightTracks(t *testing.T) {
 	t.Logf("%d armed tracks at %d samples / %.0f Hz: %d xruns", n, m.DeviceBufferSize, m.DeviceSampleRate, xr)
 	if xr > 0 {
 		t.Errorf("%d xruns while recording", xr)
+	}
+}
+
+// collectTakes polls until the stopped pass hands over its takes.
+func collectTakes(t *testing.T) []Take {
+	t.Helper()
+	var takes []Take
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		st, err := eng.PollRecording()
+		must(t, err)
+		if st.Interrupted {
+			t.Error("the pass was interrupted")
+		}
+		takes = append(takes, st.Takes...)
+		if !st.Recording {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("still recording 5 s after stop")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if st, err := eng.PollRecording(); err != nil || len(st.Takes) != 0 {
+		t.Fatalf("takes reported twice: %+v %v", st, err)
+	}
+	return takes
+}
+
+// TestSeveralInputDevices: two input devices open at once through the private
+// aggregate (iss-qtpdqnd); a track on each records a take.
+func TestSeveralInputDevices(t *testing.T) {
+	before, err := eng.CurrentDevice()
+	must(t, err)
+	if before.Type != "CoreAudio" {
+		t.Skip("needs CoreAudio")
+	}
+	ins, err := eng.Inputs()
+	must(t, err)
+	if len(ins.Audio) < 2 {
+		t.Skipf("needs two input devices, have %+v", ins.Audio)
+	}
+	d0, d1 := ins.Audio[0], ins.Audio[1]
+	t.Logf("devices: %s (%d ch), %s (%d ch); output %s", d0.Device, len(d0.Channels), d1.Device, len(d1.Channels), before.Output)
+	defer func() {
+		must(t, eng.OpenDevice(DeviceSetup{Type: before.Type, Input: before.Input, Output: before.Output, BufferSize: 128}))
+	}()
+
+	must(t, eng.OpenDevice(DeviceSetup{Type: "CoreAudio", Input: d0.Device, ExtraInputs: []string{d1.Device}, BufferSize: 128}))
+	cur, err := eng.CurrentDevice()
+	must(t, err)
+	if cur.Input != d0.Device || !slices.Equal(cur.ExtraInputs, []string{d1.Device}) {
+		t.Fatalf("open: input %q extra %q", cur.Input, cur.ExtraInputs)
+	}
+	if cur.InputChannels != len(d0.Channels)+len(d1.Channels) {
+		t.Errorf("%d input channels, want %d", cur.InputChannels, len(d0.Channels)+len(d1.Channels))
+	}
+	types, err := eng.Devices()
+	must(t, err)
+	for _, ty := range types {
+		if slices.ContainsFunc(append(ty.Inputs, ty.Outputs...), func(n string) bool { return strings.Contains(n, "DAW Inputs") }) {
+			t.Errorf("the aggregate is listed: %+v", ty)
+		}
+	}
+	ins, err = eng.Inputs()
+	must(t, err)
+	for _, a := range ins.Audio {
+		if (a.Device == d0.Device || a.Device == d1.Device) != a.Open {
+			t.Errorf("%s: open %v", a.Device, a.Open)
+		}
+	}
+	// Reopening the same set keeps the aggregate (no rebuild, no error).
+	must(t, eng.OpenDevice(DeviceSetup{Type: "CoreAudio", Input: d0.Device, ExtraInputs: []string{d1.Device}, BufferSize: 128}))
+
+	must(t, eng.BuildEdit(EditDesc{TempoBPM: 120, TimeSigNum: 4, TimeSigDen: 4, MasterGainDB: testMasterDB,
+		Tracks: []TrackDesc{{ID: 1}, {ID: 2}}}))
+	// Track 2 takes the second device's last channel, so the offset matters.
+	must(t, eng.SetTrackInput(1, InputDesc{Kind: InputAudio, Device: d0.Device, NumChannels: 1, Monitor: MonitorOff}))
+	must(t, eng.SetTrackInput(2, InputDesc{Kind: InputAudio, Device: d1.Device, FirstChannel: len(d1.Channels) - 1, NumChannels: 1, Monitor: MonitorOff}))
+	for i := int64(1); i <= 2; i++ {
+		waitInput(t, i, "ready", 3*time.Second)
+		must(t, eng.SetTrackArmed(i, true))
+	}
+	dir := t.TempDir()
+	must(t, eng.SetRecordFolder(dir))
+	must(t, eng.SetPosition(0))
+	time.Sleep(200 * time.Millisecond)
+	xr0 := xruns(t)
+	must(t, eng.Record())
+	time.Sleep(2 * time.Second)
+	must(t, eng.Stop())
+	xr := xruns(t) - xr0
+	takes := collectTakes(t)
+	if len(takes) != 2 {
+		t.Fatalf("got %d takes, want 2: %+v", len(takes), takes)
+	}
+	for _, tk := range takes {
+		t.Logf("take %+v", tk)
+		if tk.Length < 1.7 || tk.Length > 2.5 {
+			t.Errorf("track %d: length %.3f", tk.TrackID, tk.Length)
+		}
+	}
+	if xr > 0 {
+		t.Errorf("%d xruns while recording from two devices", xr)
+	}
+
+	// One device again: the aggregate goes.
+	must(t, eng.OpenDevice(DeviceSetup{Type: "CoreAudio", Input: d0.Device, BufferSize: 128}))
+	cur, err = eng.CurrentDevice()
+	must(t, err)
+	if cur.Input != d0.Device || len(cur.ExtraInputs) != 0 {
+		t.Fatalf("single device: input %q extra %q", cur.Input, cur.ExtraInputs)
+	}
+	// Track 2's device is gone; its arm is kept for when the device returns.
+	waitInput(t, 2, "unavailable", 3*time.Second)
+	waitInput(t, 1, "ready", 3*time.Second)
+}
+
+// filePeak is a file's loudest sample, from its peaks.
+func filePeak(t *testing.T, path string) float64 {
+	t.Helper()
+	data, _, err := eng.Peaks(path, 1024, 4096)
+	must(t, err)
+	p := 0.0
+	for _, v := range data {
+		p = math.Max(p, math.Abs(float64(v)))
+	}
+	return p
+}
+
+// TestAggregateChannelMap plays a tone into BlackHole (a loopback) while
+// recording from an aggregate of another device plus BlackHole, so BlackHole's
+// channels sit at an offset. The BlackHole track must hear the tone; a track on
+// a BlackHole channel nothing plays into must not.
+func TestAggregateChannelMap(t *testing.T) {
+	before, err := eng.CurrentDevice()
+	must(t, err)
+	ins, err := eng.Inputs()
+	must(t, err)
+	var loop, other AudioInput
+	for _, a := range ins.Audio {
+		switch {
+		case strings.HasPrefix(a.Device, "BlackHole") && len(a.Channels) >= 4 && loop.Device == "":
+			loop = a
+		case !strings.HasPrefix(a.Device, "BlackHole") && other.Device == "":
+			other = a
+		}
+	}
+	if loop.Device == "" || other.Device == "" || before.Type != "CoreAudio" {
+		t.Skip("needs BlackHole (4+ channels) and another input device")
+	}
+	defer func() {
+		must(t, eng.OpenDevice(DeviceSetup{Type: before.Type, Input: before.Input, Output: before.Output, BufferSize: 128}))
+	}()
+	must(t, eng.OpenDevice(DeviceSetup{Type: "CoreAudio", Input: other.Device, ExtraInputs: []string{loop.Device},
+		Output: loop.Device, BufferSize: 128}))
+
+	tone := writeTone(t, "tone.wav", 4, 440, 0.5)
+	must(t, eng.BuildEdit(EditDesc{TempoBPM: 120, TimeSigNum: 4, TimeSigDen: 4, MasterGainDB: 0,
+		Tracks: []TrackDesc{{ID: 1}, {ID: 2}, {ID: 3}},
+		Clips:  []ClipDesc{{ID: 10, TrackID: 3, Path: tone, LengthSec: 4}}}))
+	// Master plays out of BlackHole 1+2, so input 1 carries the tone and input 4 is silent.
+	must(t, eng.SetTrackInput(1, InputDesc{Kind: InputAudio, Device: loop.Device, FirstChannel: 0, NumChannels: 1, Monitor: MonitorOff}))
+	must(t, eng.SetTrackInput(2, InputDesc{Kind: InputAudio, Device: loop.Device, FirstChannel: 3, NumChannels: 1, Monitor: MonitorOff}))
+	for i := int64(1); i <= 2; i++ {
+		waitInput(t, i, "ready", 3*time.Second)
+		must(t, eng.SetTrackArmed(i, true))
+	}
+	must(t, eng.SetRecordFolder(t.TempDir()))
+	must(t, eng.SetPosition(0))
+	time.Sleep(200 * time.Millisecond)
+	must(t, eng.Record())
+	time.Sleep(2 * time.Second)
+	must(t, eng.Stop())
+	takes := collectTakes(t)
+	if len(takes) != 2 {
+		t.Fatalf("got %d takes, want 2", len(takes))
+	}
+	for _, tk := range takes {
+		p := filePeak(t, tk.Path)
+		t.Logf("track %d (%s ch %d): peak %.3f", tk.TrackID, loop.Device, map[int64]int{1: 1, 2: 4}[tk.TrackID], p)
+		if tk.TrackID == 1 && p < 0.1 {
+			t.Errorf("the tone did not reach track 1 (peak %.3f)", p)
+		}
+		if tk.TrackID == 2 && p > 0.01 {
+			t.Errorf("track 2 hears something on a silent channel (peak %.3f)", p)
+		}
 	}
 }
 

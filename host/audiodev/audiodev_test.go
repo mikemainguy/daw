@@ -165,3 +165,82 @@ func TestListenerSeesChanges(t *testing.T) {
 		t.Fatalf("%+v", got)
 	}
 }
+
+// TestTrackInputs: the devices tracks record from are opened as extra inputs
+// (one aggregate), without reopening when nothing changes.
+func TestTrackInputs(t *testing.T) {
+	f, path := setup(t)
+	f.SetDevices([]engine.DeviceType{{
+		Type:         "CoreAudio",
+		Inputs:       []string{"Built-in Mic", "Yeti Stereo Microphone", "Interface"},
+		Outputs:      []string{"Speakers", "Interface"},
+		DefaultInput: "Built-in Mic", DefaultOutput: "Speakers",
+	}})
+	m, _ := New(f, path, project.Audio{})
+	if err := m.Apply(); err != nil {
+		t.Fatal(err)
+	}
+
+	// The default input is already open: no extras.
+	if err := m.SetTrackInputs([]string{"Built-in Mic"}); err != nil {
+		t.Fatal(err)
+	}
+	if c := current(t, m); c.Input != "Built-in Mic" || len(c.ExtraInputs) != 0 {
+		t.Fatalf("one device: %+v", c)
+	}
+	if err := m.SetTrackInputs([]string{"Yeti Stereo Microphone", "Built-in Mic", "Interface"}); err != nil {
+		t.Fatal(err)
+	}
+	if c := current(t, m); c.Input != "Built-in Mic" || !reflect.DeepEqual(c.ExtraInputs, []string{"Yeti Stereo Microphone", "Interface"}) {
+		t.Fatalf("three devices: %+v", c)
+	}
+	// Same devices, another order: no reopen.
+	n := f.Opens()
+	if err := m.SetTrackInputs([]string{"Interface", "Yeti Stereo Microphone"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Rescan(); err != nil {
+		t.Fatal(err)
+	}
+	if f.Opens() != n {
+		t.Fatal("reopened for the same devices")
+	}
+
+	// Missing devices are warned about and skipped.
+	if err := m.SetTrackInputs([]string{"Yeti Stereo Microphone", "Gone"}); err != nil {
+		t.Fatal(err)
+	}
+	st := m.State()
+	if !reflect.DeepEqual(st.Current.ExtraInputs, []string{"Yeti Stereo Microphone"}) || len(st.Warnings) != 1 || !strings.Contains(st.Warnings[0], "Gone") {
+		t.Fatalf("missing device: %+v %v", st.Current, st.Warnings)
+	}
+
+	// No input chosen: the first track device becomes the input.
+	if err := m.SetUser(project.Audio{Input: engine.NoInput}); err != nil {
+		t.Fatal(err)
+	}
+	if c := current(t, m); c.Input != "Yeti Stereo Microphone" || len(c.ExtraInputs) != 0 {
+		t.Fatalf("no input chosen: %+v", c)
+	}
+
+	// The aggregate fails: the chosen devices alone, with a warning.
+	if err := m.SetUser(project.Audio{}); err != nil {
+		t.Fatal(err)
+	}
+	f.BreakOutput("Interface") // the fake fails an aggregate with a broken member
+	if err := m.SetTrackInputs([]string{"Interface"}); err != nil {
+		t.Fatalf("fallback should succeed: %v", err)
+	}
+	st = m.State()
+	if st.Current.Input != "Built-in Mic" || len(st.Current.ExtraInputs) != 0 || len(st.Warnings) < 2 {
+		t.Fatalf("aggregate failed: %+v %v", st.Current, st.Warnings)
+	}
+
+	// No tracks use inputs: back to one device.
+	if err := m.SetTrackInputs(nil); err != nil {
+		t.Fatal(err)
+	}
+	if c := current(t, m); len(c.ExtraInputs) != 0 {
+		t.Fatalf("no track inputs: %+v", c)
+	}
+}

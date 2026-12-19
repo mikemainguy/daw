@@ -146,25 +146,35 @@ const stacked = (clips: Clip[]) =>
   clips.slice().sort((a, b) => (a.layer ?? 0) - (b.layer ?? 0) || a.id - b.id);
 
 const inputKey = (i?: Input) =>
-  !i ? "" : i.kind === "midi" ? `m:${i.device}` : `a:${i.channel ?? 0}:${i.channels ?? 1}`;
+  !i ? "" : i.kind === "midi" ? `m:${i.device}` : `a:${i.device}:${i.channel ?? 0}:${i.channels ?? 1}`;
 
-/** Chooses what the track records from, among the open input's channels and MIDI inputs. */
+type Opt = { key: string; label: string; input: Input };
+
+/** Chooses what the track records from: any connected input device's channels
+ *  (the server opens every device the tracks use, together) or a MIDI input. */
 function InputPicker({ track }: { track: Track }) {
   const inputs = session.status?.inputs;
-  const dev = inputs?.audio.device ?? "";
-  const chans = inputs?.audio.channels ?? [];
-  const opts: { key: string; label: string; input: Input }[] = [];
-  chans.forEach((name, i) =>
-    opts.push({ key: `a:${i}:1`, label: `${i + 1}: ${name}`, input: { kind: "audio", device: dev, channel: i, channels: 1 } }),
-  );
-  for (let i = 0; i + 1 < chans.length; i += 2)
-    opts.push({ key: `a:${i}:2`, label: `${i + 1}+${i + 2} stereo`, input: { kind: "audio", device: dev, channel: i, channels: 2 } });
-  for (const m of inputs?.midi ?? []) opts.push({ key: `m:${m}`, label: `MIDI: ${m}`, input: { kind: "midi", device: m } });
+  const groups: { label: string; opts: Opt[] }[] = [];
+  for (const a of inputs?.audio ?? []) {
+    const chans = a.channels ?? [];
+    const dev = a.device;
+    const opts: Opt[] = [];
+    const add = (channel: number, channels: number, label: string) => {
+      const input: Input = { kind: "audio", device: dev, channel, channels };
+      opts.push({ key: inputKey(input), label, input });
+    };
+    chans.forEach((name, i) => add(i, 1, `${i + 1}: ${name}`));
+    for (let i = 0; i + 1 < chans.length; i += 2) add(i, 2, `${i + 1}+${i + 2} stereo`);
+    groups.push({ label: dev, opts });
+  }
+  const midi = (inputs?.midi ?? []).map((m): Opt => ({ key: `m:${m}`, label: m, input: { kind: "midi", device: m } }));
+  if (midi.length) groups.push({ label: "MIDI", opts: midi });
+  const opts = groups.flatMap((g) => g.opts);
 
   const cur = track.input;
   const key = inputKey(cur);
-  // An input on another (absent) device stays listed so it is not silently changed.
-  const foreign = cur && (cur.kind === "midi" ? !inputs?.midi?.includes(cur.device) : cur.device !== dev);
+  // An input on a device that is not connected stays listed so it is not silently changed.
+  const foreign = cur && !opts.some((o) => o.key === key);
   return (
     <select
       className="input"
@@ -178,11 +188,17 @@ function InputPicker({ track }: { track: Track }) {
       }}
     >
       <option value="">No input</option>
-      {foreign && <option value="x">{cur.kind === "midi" ? `MIDI: ${cur.device}` : `${cur.device} (not open)`}</option>}
-      {opts.map((o) => (
-        <option key={o.key} value={o.key}>
-          {o.label}
-        </option>
+      {foreign && (
+        <option value="x">{cur.kind === "midi" ? `MIDI: ${cur.device}` : `${cur.device} (not connected)`}</option>
+      )}
+      {groups.map((g) => (
+        <optgroup key={g.label} label={g.label}>
+          {g.opts.map((o) => (
+            <option key={o.key} value={o.key}>
+              {o.label}
+            </option>
+          ))}
+        </optgroup>
       ))}
     </select>
   );

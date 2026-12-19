@@ -71,6 +71,8 @@ export type DeviceType = {
 export type DeviceInfo = {
   type: string;
   input: string;
+  /** more input devices open alongside input, for tracks that record from them */
+  extraInputs: string[] | null;
   output: string;
   sampleRate: number;
   bufferSize: number;
@@ -118,7 +120,9 @@ export type Patch = {
   order?: number[];
 };
 
-export type Inputs = { audio: { device: string; channels: string[] | null }; midi: string[] | null };
+/** Every connected audio input device; open: in use now (the server opens the devices tracks name). */
+export type AudioInput = { device: string; channels: string[] | null; open: boolean };
+export type Inputs = { audio: AudioInput[] | null; midi: string[] | null };
 
 export type InputStatus = {
   trackId: number;

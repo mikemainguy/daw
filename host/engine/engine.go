@@ -288,8 +288,10 @@ type DeviceType struct {
 
 // DeviceInfo is the open device. Input and Output are "" when nothing is open.
 type DeviceInfo struct {
-	Type           string    `json:"type"`
-	Input          string    `json:"input"`
+	Type  string `json:"type"`
+	Input string `json:"input"`
+	// ExtraInputs are the other input devices open alongside Input.
+	ExtraInputs    []string  `json:"extraInputs"`
 	Output         string    `json:"output"`
 	SampleRate     float64   `json:"sampleRate"`
 	BufferSize     int       `json:"bufferSize"`
@@ -302,8 +304,12 @@ type DeviceInfo struct {
 // DeviceSetup asks for a device. Empty Type keeps the current driver; an empty
 // Input/Output name means the driver's system default; Input "none" opens no
 // input; zero SampleRate/BufferSize let the device choose.
+//
+// ExtraInputs (CoreAudio) are more input devices to record from alongside
+// Input; the engine combines them into a private aggregate device.
 type DeviceSetup struct {
 	Type, Input, Output string
+	ExtraInputs         []string
 	SampleRate          float64
 	BufferSize          int
 }
@@ -349,11 +355,24 @@ func (e *Engine) OpenDevice(d DeviceSetup) error {
 		_type: cs(d.Type), input: cs(d.Input), output: cs(d.Output),
 		sample_rate: C.double(d.SampleRate), buffer_size: C.int32_t(d.BufferSize),
 	}
+	// The name array lives in C memory: cgo forbids Go memory holding pointers here.
+	var extras []*C.char
+	if n := len(d.ExtraInputs); n > 0 {
+		arr := (**C.char)(C.malloc(C.size_t(n) * C.size_t(unsafe.Sizeof((*C.char)(nil)))))
+		extras = unsafe.Slice(arr, n)
+		for i, name := range d.ExtraInputs {
+			extras[i] = C.CString(name)
+		}
+		setup.extra_inputs, setup.num_extra_inputs = arr, C.int32_t(n)
+	}
 	defer func() {
-		for _, p := range []*C.char{setup._type, setup.input, setup.output} {
+		for _, p := range append([]*C.char{setup._type, setup.input, setup.output}, extras...) {
 			if p != nil {
 				C.free(unsafe.Pointer(p))
 			}
+		}
+		if setup.extra_inputs != nil {
+			C.free(unsafe.Pointer(setup.extra_inputs))
 		}
 	}()
 	return e.err(C.engine_open_device(e.h, &setup))
@@ -389,11 +408,16 @@ type InputDesc struct {
 
 // Inputs is what can be recorded from now.
 type Inputs struct {
-	Audio struct {
-		Device   string   `json:"device"`   // the open input device; "" when none
-		Channels []string `json:"channels"` // its channel names
-	} `json:"audio"`
-	MIDI []string `json:"midi"`
+	Audio []AudioInput `json:"audio"`
+	MIDI  []string     `json:"midi"`
+}
+
+// AudioInput is one connected input device. Open: it is open now, so tracks
+// that use it can be ready; the session asks for the devices tracks name.
+type AudioInput struct {
+	Device   string   `json:"device"`
+	Channels []string `json:"channels"`
+	Open     bool     `json:"open"`
 }
 
 // InputStatus says whether a track's input has taken effect.

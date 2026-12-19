@@ -37,7 +37,7 @@ mod_srcs = $(filter-out $(call mod_skip,$(1)),$(1))
 JUCE_SRCS := $(foreach m,$(JUCE_MODULES),$(call mod_srcs,$(call mod_all,$(m))))
 TE_SRCS   := $(wildcard $(TE)/tracktion_engine/tracktion_engine_*.cpp) \
              $(TE)/tracktion_graph/tracktion_graph.cpp $(TE)/tracktion_core/tracktion_core.cpp
-OWN_SRCS  := src/engine_c_api.cpp
+OWN_SRCS  := src/engine_c_api.cpp src/coreaudio_inputs.cpp
 
 obj = $(BUILD)/$(basename $(notdir $(1))).o
 LIB_OBJS := $(foreach s,$(JUCE_SRCS) $(TE_SRCS),$(call obj,$(s)))
@@ -60,9 +60,13 @@ $(call obj,$(1)): $(1) | $(BUILD)
 endef
 $(foreach s,$(JUCE_SRCS) $(TE_SRCS),$(eval $(call compile_rule,$(s))))
 
-$(BUILD)/engine_c_api.o: src/engine_c_api.cpp include/engine_c_api.h | $(BUILD)
+$(BUILD)/engine_c_api.o: src/engine_c_api.cpp include/engine_c_api.h src/coreaudio_inputs.h | $(BUILD)
 	@echo "  CXX $(notdir $<)"
 	@clang++ $(CXXFLAGS) -Wall -Wextra -x objective-c++ -c $< -o $@
+
+$(BUILD)/coreaudio_inputs.o: src/coreaudio_inputs.cpp src/coreaudio_inputs.h | $(BUILD)
+	@echo "  CXX $(notdir $<)"
+	@clang++ $(CXXFLAGS) -Wall -Wextra -c $< -o $@
 
 # Frameworks the Go linker needs (printed for the cgo LDFLAGS).
 frameworks:
