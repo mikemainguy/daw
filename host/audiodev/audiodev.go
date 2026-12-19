@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 
 	"daw/engine"
@@ -320,4 +321,19 @@ func describe(d engine.DeviceSetup, avail []engine.DeviceType) string {
 		s += " with input " + c.Input
 	}
 	return s
+}
+
+// IsBuiltInSpeakers reports whether an output device is the computer's own
+// speakers, where monitoring a microphone live would feed back.
+func IsBuiltInSpeakers(output string) bool {
+	o := strings.ToLower(output)
+	if !strings.Contains(o, "speaker") {
+		return false
+	}
+	for _, m := range []string{"macbook", "imac", "mac mini", "mac studio", "mac pro", "built-in", "studio display"} {
+		if strings.Contains(o, m) {
+			return true
+		}
+	}
+	return false
 }

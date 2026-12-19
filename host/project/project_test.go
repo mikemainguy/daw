@@ -22,13 +22,15 @@ func sample() *Project {
 	p.Master.GainDB = -3
 	drums, bass := p.NewID(), p.NewID()
 	p.Tracks = []Track{
-		{ID: drums, Name: "Drums", Color: "#e0a030", GainDB: -2.5, Pan: -0.25, Clips: []Clip{
-			{ID: p.NewID(), Name: "Beat", Source: "audio/beat.wav", Start: 0, Offset: 0, Length: 8},
-			{ID: p.NewID(), Name: "Beat", Source: "audio/beat.wav", Start: 8, Offset: 1.5, Length: 4, GainDB: -6},
-		}},
-		{ID: bass, Name: "Bass", GainDB: 0, Pan: 0.5, Mute: true, Solo: true, Clips: []Clip{
-			{ID: p.NewID(), Name: "Riff", Source: "audio/riff.wav", Start: 2.25, Offset: 0.125, Length: 3.75, GainDB: 3},
-		}},
+		{ID: drums, Name: "Drums", Color: "#e0a030", GainDB: -2.5, Pan: -0.25,
+			Input: &Input{Kind: InputAudio, Device: "Yeti Stereo Microphone", Channel: 0, Channels: 2, Monitor: MonitorOff}, Clips: []Clip{
+				{ID: p.NewID(), Name: "Beat", Source: "audio/beat.wav", Start: 0, Offset: 0, Length: 8},
+				{ID: p.NewID(), Name: "Beat", Source: "audio/beat.wav", Start: 8, Offset: 1.5, Length: 4, GainDB: -6},
+			}},
+		{ID: bass, Name: "Bass", GainDB: 0, Pan: 0.5, Mute: true, Solo: true,
+			Input: &Input{Kind: InputMIDI, Device: "Keystation 49"}, Clips: []Clip{
+				{ID: p.NewID(), Name: "Riff", Source: "audio/riff.wav", Start: 2.25, Offset: 0.125, Length: 3.75, GainDB: 3},
+			}},
 	}
 	return p
 }
@@ -216,6 +218,12 @@ func TestValidate(t *testing.T) {
 		"source outside":      func(p *Project) { p.Tracks[0].Clips[0].Source = "beat.wav" },
 		"backslash source":    func(p *Project) { p.Tracks[0].Clips[0].Source = `audio\beat.wav` },
 		"bare audio dir":      func(p *Project) { p.Tracks[0].Clips[0].Source = "audio/" },
+		"input kind":          func(p *Project) { p.Tracks[0].Input.Kind = "usb" },
+		"input no device":     func(p *Project) { p.Tracks[0].Input.Device = " " },
+		"input 3 channels":    func(p *Project) { p.Tracks[0].Input.Channels = 3 },
+		"input neg channel":   func(p *Project) { p.Tracks[0].Input.Channel = -1 },
+		"midi with channels":  func(p *Project) { p.Tracks[1].Input.Channels = 2 },
+		"input monitor":       func(p *Project) { p.Tracks[0].Input.Monitor = "sometimes" },
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {

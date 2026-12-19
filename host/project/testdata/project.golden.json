@@ -18,6 +18,12 @@
       "pan": -0.25,
       "mute": false,
       "solo": false,
+      "input": {
+        "kind": "audio",
+        "device": "Yeti Stereo Microphone",
+        "channels": 2,
+        "monitor": "off"
+      },
       "clips": [
         {
           "id": 3,
@@ -46,6 +52,10 @@
       "pan": 0.5,
       "mute": true,
       "solo": true,
+      "input": {
+        "kind": "midi",
+        "device": "Keystation 49"
+      },
       "clips": [
         {
           "id": 5,

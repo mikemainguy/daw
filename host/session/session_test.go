@@ -46,6 +46,19 @@ func checkEngine(t *testing.T, s *Session, f *fakeengine.Engine) {
 	if f.Tempo != [3]float64{want.TempoBPM, float64(want.TimeSigNum), float64(want.TimeSigDen)} || f.Master != want.MasterGainDB {
 		t.Fatalf("engine tempo/master %v %v", f.Tempo, f.Master)
 	}
+	gotIn, gotArmed := f.InputsAndArmed()
+	wantIn, wantArmed := map[int64]engine.InputDesc{}, map[int64]bool{}
+	for _, tr := range s.model.Tracks {
+		if tr.Input != nil {
+			wantIn[tr.ID] = inputDesc(tr.Input, s.appliedBuiltIn)
+		}
+	}
+	for id := range s.armed {
+		wantArmed[id] = true
+	}
+	if !reflect.DeepEqual(gotIn, wantIn) || !reflect.DeepEqual(gotArmed, wantArmed) {
+		t.Fatalf("engine inputs %+v armed %v, want %+v armed %v", gotIn, gotArmed, wantIn, wantArmed)
+	}
 }
 
 // client mirrors what the web client does with snapshots and patches.
@@ -139,7 +152,7 @@ func checkAll(t *testing.T, s *Session, f *fakeengine.Engine, c *client) {
 	if !reflect.DeepEqual(c.p, s.model) {
 		t.Fatalf("client model differs\n got  %+v\n want %+v", c.p, s.model)
 	}
-	if c.version != s.version || c.info != s.info {
+	if c.version != s.version || !reflect.DeepEqual(c.info, s.info) {
 		t.Fatalf("client version/info %d %+v, want %d %+v", c.version, c.info, s.version, s.info)
 	}
 }
@@ -381,4 +394,69 @@ func TestDiffIsMinimal(t *testing.T) {
 	if !Diff(a, a.Clone()).Empty() {
 		t.Fatal("no change should be an empty patch")
 	}
+}
+
+func TestTrackInputsAndArming(t *testing.T) {
+	s, f, c := newSession(t)
+	tr := apply(t, s, Command{Type: "addTrack"}).TrackID
+	if _, err := s.Apply(Command{Type: "armTrack", TrackID: tr, On: true}); err == nil {
+		t.Fatal("armed a track without an input")
+	}
+	mic := project.Input{Kind: project.InputAudio, Device: "Yeti", Channel: 0, Channels: 2}
+	apply(t, s, Command{Type: "setTrackInput", TrackID: tr, Input: &mic})
+	apply(t, s, Command{Type: "armTrack", TrackID: tr, On: true})
+	if !slices.Equal(s.info.Armed, []int64{tr}) || !slices.Equal(c.info.Armed, []int64{tr}) {
+		t.Fatalf("armed %v, client %v", s.info.Armed, c.info.Armed)
+	}
+	checkAll(t, s, f, c)
+
+	// Arming is not an edit: undo goes back past it to the input change, which disarms.
+	if s.info.UndoLabel != "Set Track Input" {
+		t.Fatalf("undo label %q", s.info.UndoLabel)
+	}
+	apply(t, s, Command{Type: "undo"})
+	if len(s.info.Armed) != 0 {
+		t.Fatalf("still armed after the input was undone: %v", s.info.Armed)
+	}
+	checkAll(t, s, f, c)
+	apply(t, s, Command{Type: "redo"})
+	apply(t, s, Command{Type: "armTrack", TrackID: tr, On: true})
+
+	// Changing the input keeps the arm; monitoring auto turns off on built-in speakers only.
+	if d := f.Inputs[tr]; d.Monitor != engine.MonitorAuto {
+		t.Fatalf("monitor %v", d.Monitor)
+	}
+	s.SetBuiltInOutput(true)
+	s.syncMonitoring() // normally on its own goroutine
+	if d := f.Inputs[tr]; d.Monitor != engine.MonitorOff {
+		t.Fatalf("auto monitoring on built-in speakers: %v", d.Monitor)
+	}
+	keys := project.Input{Kind: project.InputMIDI, Device: "Keystation"}
+	apply(t, s, Command{Type: "setTrackInput", TrackID: tr, Input: &keys})
+	if d := f.Inputs[tr]; d.Kind != engine.InputMIDI || d.Monitor != engine.MonitorOn || !f.Armed[tr] {
+		t.Fatalf("midi input %+v armed %v", d, f.Armed[tr])
+	}
+	checkAll(t, s, f, c)
+
+	// Bad inputs are refused; removing the track drops input and arm.
+	if _, err := s.Apply(Command{Type: "setTrackInput", TrackID: tr, Input: &project.Input{Kind: "usb", Device: "x"}}); err == nil {
+		t.Fatal("bad input accepted")
+	}
+	apply(t, s, Command{Type: "removeTrack", TrackID: tr})
+	if len(s.info.Armed) != 0 || len(f.Inputs) != 0 {
+		t.Fatalf("removed track left armed %v inputs %v", s.info.Armed, f.Inputs)
+	}
+	checkAll(t, s, f, c)
+
+	// Save and reopen restores the input (but not the arm).
+	tr = apply(t, s, Command{Type: "addTrack"}).TrackID
+	apply(t, s, Command{Type: "setTrackInput", TrackID: tr, Input: &mic})
+	apply(t, s, Command{Type: "armTrack", TrackID: tr, On: true})
+	dir := filepath.Join(t.TempDir(), "song")
+	apply(t, s, Command{Type: "saveProjectAs", Path: dir})
+	apply(t, s, Command{Type: "openProject", Path: dir + project.BundleExt})
+	if d, ok := f.Inputs[tr]; !ok || d.Device != "Yeti" || len(s.info.Armed) != 0 {
+		t.Fatalf("reopened: input %+v armed %v", d, s.info.Armed)
+	}
+	checkAll(t, s, f, c)
 }

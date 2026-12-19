@@ -272,7 +272,7 @@ func TestEditSequenceOverWebSocket(t *testing.T) {
 	for name, c := range map[string]*wsClient{"a": a, "b": b} {
 		c.waitFor(func() bool { return c.version == snap.Version }, name+" at version "+fmt.Sprint(snap.Version))
 		c.mu.Lock()
-		if !reflect.DeepEqual(c.p, snap.Project) || c.info != snap.Info {
+		if !reflect.DeepEqual(c.p, snap.Project) || !reflect.DeepEqual(c.info, snap.Info) {
 			t.Fatalf("client %s differs from the snapshot:\n got  %+v %+v\n want %+v %+v", name, c.p, c.info, snap.Project, snap.Info)
 		}
 		c.mu.Unlock()
@@ -414,4 +414,48 @@ func TestAudioDevices(t *testing.T) {
 	if res := c.do(map[string]any{"type": "scanDevices"}); res["ok"] != true {
 		t.Fatal(res)
 	}
+}
+
+type fakeInputs struct {
+	mu     sync.Mutex
+	ins    engine.Inputs
+	status []engine.InputStatus
+}
+
+func (f *fakeInputs) Inputs() (engine.Inputs, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.ins, nil
+}
+
+func (f *fakeInputs) InputStatus() ([]engine.InputStatus, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.status), nil
+}
+
+func TestInputStatusPublished(t *testing.T) {
+	h := newHarness(t)
+	c := h.dial()
+	src := &fakeInputs{}
+	src.ins.Audio.Device = "Yeti"
+	src.ins.Audio.Channels = []string{"L", "R"}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go h.srv.WatchInputs(ctx, src, 5*time.Millisecond)
+
+	status := func() map[string]any { return c.status } // waitFor holds c.mu
+	c.waitFor(func() bool {
+		in, _ := status()["inputs"].(map[string]any)
+		a, _ := in["audio"].(map[string]any)
+		return a["device"] == "Yeti"
+	}, "inputs in status")
+
+	src.mu.Lock()
+	src.status = []engine.InputStatus{{TrackID: 7, State: "ready", Armed: true}}
+	src.mu.Unlock()
+	c.waitFor(func() bool {
+		st, _ := status()["inputStatus"].([]any)
+		return len(st) == 1 && st[0].(map[string]any)["state"] == "ready"
+	}, "track input status")
 }

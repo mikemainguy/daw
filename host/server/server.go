@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strconv"
 	"sync"
@@ -31,6 +32,7 @@ import (
 	"github.com/coder/websocket"
 
 	"daw/audiodev"
+	"daw/engine"
 	"daw/meters"
 	"daw/peaks"
 	"daw/project"
@@ -52,6 +54,16 @@ type Status struct {
 	Type   string          `json:"type"` // "status"
 	Device string          `json:"device"`
 	Audio  *audiodev.State `json:"audio,omitempty"` // device choice; nil until known
+	// Inputs is what tracks can record from now; InputStatus says, per track with
+	// an input, whether it is ready, pending or not connected.
+	Inputs      *engine.Inputs       `json:"inputs,omitempty"`
+	InputStatus []engine.InputStatus `json:"inputStatus"`
+}
+
+// InputSource reports recording inputs (engine.Engine implements it).
+type InputSource interface {
+	Inputs() (engine.Inputs, error)
+	InputStatus() ([]engine.InputStatus, error)
 }
 
 // AudioDevices is the device chooser (audiodev.Manager implements it).
@@ -86,6 +98,7 @@ type client struct {
 func New(t Transport, sess *session.Session, p *meters.Poller, pk *peaks.Service) *Server {
 	s := &Server{transport: t, sess: sess, poller: p, peaks: pk, clients: map[*client]struct{}{}}
 	s.status.Type = "status"
+	s.status.InputStatus = []engine.InputStatus{}
 	sess.SetListener(s.publish)
 	return s
 }
@@ -108,6 +121,51 @@ func (s *Server) SetAudioState(st audiodev.State) {
 	}
 	s.mu.Unlock()
 	s.publish(s.statusMsg())
+}
+
+// WatchInputs polls src every interval until ctx ends, publishing a status
+// message whenever the available inputs or any track's input state change.
+func (s *Server) WatchInputs(ctx context.Context, src InputSource, every time.Duration) {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		s.pollInputs(src)
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+func (s *Server) pollInputs(src InputSource) {
+	ins, err := src.Inputs()
+	if err != nil {
+		return
+	}
+	st, err := src.InputStatus()
+	if err != nil {
+		return
+	}
+	if st == nil {
+		st = []engine.InputStatus{}
+	}
+	if ins.Audio.Channels == nil {
+		ins.Audio.Channels = []string{}
+	}
+	if ins.MIDI == nil {
+		ins.MIDI = []string{}
+	}
+	sort.Slice(st, func(i, j int) bool { return st[i].TrackID < st[j].TrackID })
+	s.mu.Lock()
+	changed := s.status.Inputs == nil || !reflect.DeepEqual(*s.status.Inputs, ins) || !reflect.DeepEqual(s.status.InputStatus, st)
+	if changed {
+		s.status.Inputs, s.status.InputStatus = &ins, st
+	}
+	s.mu.Unlock()
+	if changed {
+		s.publish(s.statusMsg())
+	}
 }
 
 func (s *Server) SetDevice(name string) {

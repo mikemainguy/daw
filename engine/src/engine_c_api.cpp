@@ -12,7 +12,9 @@
 
 #include "engine_c_api.h"
 
+#include <algorithm>
 #include <array>
+#include <climits>
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
@@ -158,6 +160,13 @@ struct PolledState
 // measured 1 xrun per 10 s with 8 tracks at 3% CPU, versus 0 single-threaded
 // (at 1% CPU). So render on the audio thread alone until multi-core rendering
 // joins the workgroup. DAW_AUDIO_CPUS overrides, for experiments.
+//
+// Wave inputs: Tracktion turns the open device's input channels into WaveInputDevices,
+// normally as fixed stereo pairs, all enabled. Each enabled one costs a copy, a level
+// meter and a retrospective buffer every block, and a fixed grouping can't give one
+// track channel 1 and another channels 1+2. So we describe exactly the channel groups
+// tracks have asked for (they may overlap: each device copies its own channels from
+// the raw input), and nothing else. Outputs stay standard stereo pairs.
 struct DawBehaviour : te::EngineBehaviour
 {
     int getNumberOfCPUsToUseForAudio() override
@@ -166,6 +175,31 @@ struct DawBehaviour : te::EngineBehaviour
             return juce::jmax (1, std::atoi (v));
         return 1;
     }
+
+    bool isDescriptionOfWaveDevicesSupported() override  { return true; }
+
+    void describeWaveDevices (std::vector<te::WaveDeviceDescription>& list, juce::AudioIODevice& dev, bool isInput) override
+    {
+        list.clear();   // Tracktion passes its previous list in
+
+        if (isInput)
+        {
+            const auto n = (uint32_t) dev.getInputChannelNames().size();
+
+            for (auto [first, count] : inputGroups)
+                if (first + count <= n)
+                    list.push_back (te::WaveDeviceDescription::withNumChannels ({}, first, count, true));
+            return;
+        }
+
+        const auto n = (uint32_t) dev.getOutputChannelNames().size();
+
+        for (uint32_t ch = 0; ch < n; ch += 2)
+            list.push_back (te::WaveDeviceDescription::withNumChannels ({}, ch, std::min<uint32_t> (2, n - ch), true));
+    }
+
+    // (first channel, channel count) pairs; message thread only.
+    std::vector<std::pair<uint32_t, uint32_t>> inputGroups;
 };
 
 te::TimePosition tp (double s)  { return te::TimePosition::fromSeconds (s); }
@@ -176,7 +210,9 @@ struct engine : private juce::Timer
 {
     engine()
     {
-        tracktionEngine = std::make_unique<te::Engine> ("audio-daw", nullptr, std::make_unique<DawBehaviour>());
+        auto b = std::make_unique<DawBehaviour>();
+        behaviour = b.get();
+        tracktionEngine = std::make_unique<te::Engine> ("audio-daw", nullptr, std::move (b));
         tracktionEngine->getPluginManager().createBuiltInType<MeterTapPlugin>();
         formats.registerBasicFormats();
         startTimerHz (20);
@@ -230,6 +266,212 @@ struct engine : private juce::Timer
             polled.inLatency = dev->getInputLatencyInSamples();
             polled.xruns = dev->getXRunCount();
         }
+
+        reconcileInputs();
+    }
+
+    // ---- track inputs (message thread) ----------------------------------------
+    struct WantedInput
+    {
+        int kind = ENGINE_INPUT_NONE;
+        juce::String device;
+        int first = 0, count = 0;
+        int monitor = ENGINE_MONITOR_AUTO;
+        bool armed = false;
+    };
+
+    std::map<int64_t, WantedInput> wantedInputs;
+    std::map<int64_t, juce::String> inputState;   // track id -> ready | pending | unavailable
+
+    juce::String currentInputDeviceName() const
+    {
+        auto& dm = tracktionEngine->getDeviceManager().deviceManager;
+        return dm.getCurrentAudioDevice() != nullptr ? dm.getAudioDeviceSetup().inputDeviceName : juce::String();
+    }
+
+    static std::pair<int, int> channelRange (te::WaveInputDevice& wi)
+    {
+        int lo = INT_MAX, n = 0;
+        for (const auto& ci : wi.getChannels())
+        {
+            lo = std::min (lo, ci.indexInDevice);
+            ++n;
+        }
+        return { n > 0 ? lo : -1, n };
+    }
+
+    // The Tracktion device for a wish, or null with the reason in `state`.
+    te::InputDevice* findInputDevice (const WantedInput& w, juce::String& state)
+    {
+        auto& dm = tracktionEngine->getDeviceManager();
+        state = "unavailable";
+
+        if (w.kind == ENGINE_INPUT_AUDIO)
+        {
+            auto* dev = dm.deviceManager.getCurrentAudioDevice();
+
+            if (dev == nullptr || w.device != currentInputDeviceName()
+                || w.first + w.count > dev->getInputChannelNames().size())
+                return nullptr;
+
+            state = "pending";
+
+            for (auto* wi : dm.getWaveInputDevices())
+                if (wi->isEnabled() && channelRange (*wi) == std::make_pair (w.first, w.count))
+                    return wi;
+
+            return nullptr;
+        }
+
+        if (w.kind == ENGINE_INPUT_MIDI)
+        {
+            for (auto& m : dm.getMidiInDevices())
+            {
+                if (m->getDeviceType() != te::InputDevice::physicalMidiDevice || m->getName() != w.device)
+                    continue;
+
+                state = "pending";
+
+                if (! m->isEnabled())
+                {
+                    m->setEnabled (true);   // rescans asynchronously
+                    return nullptr;
+                }
+
+                return m.get();
+            }
+        }
+
+        return nullptr;
+    }
+
+    static te::InputDevice::MonitorMode monitorMode (int m)
+    {
+        switch (m)
+        {
+            case ENGINE_MONITOR_OFF: return te::InputDevice::MonitorMode::off;
+            case ENGINE_MONITOR_ON:  return te::InputDevice::MonitorMode::on;
+            default:                 return te::InputDevice::MonitorMode::automatic;
+        }
+    }
+
+    // Brings Tracktion's devices and the Edit's input targets in line with
+    // wantedInputs. Device-list changes are asynchronous in Tracktion, so this runs
+    // on every timer tick and converges over a few of them.
+    void reconcileInputs()
+    {
+        auto& dm = tracktionEngine->getDeviceManager();
+        const bool recording = edit != nullptr && edit->getTransport().isRecording();
+
+        // 1. The wave input groups the tracks need on the open device.
+        const auto inName = currentInputDeviceName();
+        std::vector<std::pair<uint32_t, uint32_t>> groups;
+
+        for (auto& [id, w] : wantedInputs)
+            if (w.kind == ENGINE_INPUT_AUDIO && w.device == inName && track (id) != nullptr)
+                groups.emplace_back ((uint32_t) w.first, (uint32_t) w.count);
+
+        std::sort (groups.begin(), groups.end());
+        groups.erase (std::unique (groups.begin(), groups.end()), groups.end());
+
+        // Rebuilding devices tears down input instances, so never during a take.
+        if (groups != behaviour->inputGroups && ! recording && dm.deviceManager.getCurrentAudioDevice() != nullptr)
+        {
+            behaviour->inputGroups = groups;
+            dm.applyWaveDeviceLayout (dm.getCurrentWaveDeviceLayout());   // re-runs describeWaveDevices
+        }
+
+        inputState.clear();
+
+        if (edit == nullptr)
+            return;
+
+        auto* ctx = edit->getCurrentPlaybackContext();
+
+        if (ctx == nullptr)
+            return;
+
+        // 2. Resolve each wish to a device and its instance in this Edit.
+        std::map<te::EditItemID, std::pair<int64_t, te::InputDeviceInstance*>> wantedByItem;
+
+        for (auto& [id, w] : wantedInputs)
+        {
+            auto* t = track (id);
+
+            if (t == nullptr)
+                continue;
+
+            juce::String state;
+            auto* dev = findInputDevice (w, state);
+            auto* inst = dev != nullptr ? ctx->getInputFor (dev) : nullptr;
+            inputState[id] = inst != nullptr ? "ready" : state;
+            wantedByItem[t->itemID] = { id, inst };
+        }
+
+        // 3. Drop targets that are no longer wanted.
+        for (auto* inst : ctx->getAllInputs())
+            for (auto target : inst->getTargets())
+                if (auto it = wantedByItem.find (target); it == wantedByItem.end() || it->second.second != inst)
+                    if (! inst->isRecording (target))
+                        [[maybe_unused]] auto r = inst->removeTarget (target, nullptr);
+
+        // 4. Add wanted targets; sync arm and monitor state.
+        for (auto& [item, entry] : wantedByItem)
+        {
+            auto [id, inst] = entry;
+
+            if (inst == nullptr)
+                continue;
+
+            const auto& w = wantedInputs[id];
+
+            if (! inst->getTargets().contains (item))
+            {
+                if (auto r = inst->setTarget (item, false, nullptr, 0); ! r)
+                {
+                    inputState[id] = "unavailable";
+                    continue;
+                }
+            }
+
+            if (inst->isRecordingEnabled (item) != w.armed)
+                inst->setRecordingEnabled (item, w.armed);
+
+            auto& dev = inst->getInputDevice();
+
+            if (dev.getMonitorMode() != monitorMode (w.monitor))
+                dev.setMonitorMode (monitorMode (w.monitor));
+        }
+    }
+
+    juce::var inputStatusVar()
+    {
+        juce::Array<juce::var> out;
+
+        for (auto& [id, w] : wantedInputs)
+        {
+            auto* t = track (id);
+
+            if (t == nullptr)
+                continue;
+
+            auto obj = new juce::DynamicObject();
+            obj->setProperty ("trackId", (juce::int64) id);
+            auto it = inputState.find (id);
+            obj->setProperty ("state", it != inputState.end() ? it->second : juce::String ("pending"));
+            obj->setProperty ("armed", w.armed);
+
+            bool monitoring = false;
+            if (auto* ctx = edit != nullptr ? edit->getCurrentPlaybackContext() : nullptr)
+                for (auto* inst : ctx->getAllInputs())
+                    if (inst->getTargets().contains (t->itemID) && inst->isLivePlayEnabled (*t))
+                        monitoring = true;
+
+            obj->setProperty ("monitoring", monitoring);
+            out.add (juce::var (obj));
+        }
+
+        return out;
     }
 
     using TapPtr = juce::ReferenceCountedObjectPtr<MeterTapPlugin>;
@@ -448,6 +690,7 @@ struct engine : private juce::Timer
     }
 
     // --------------------------------------------------------------------------
+    DawBehaviour* behaviour = nullptr;   // owned by tracktionEngine
     std::unique_ptr<te::Engine> tracktionEngine;
 
     // Declared before `edit` so they outlive every plugin that points at them.
@@ -634,6 +877,8 @@ int engine_build_edit (engine_t* e, const engine_edit_desc_t* d)
         tap->setGainDb (d->master_gain_db);
 
         e->installEdit (std::move (ed), std::move (tracks), std::move (clips), std::move (tap), std::move (trackTaps));
+        e->wantedInputs.clear();   // a new Edit may reuse track IDs; the host re-sends inputs
+        e->reconcileInputs();
         return ENGINE_OK;
     });
 }
@@ -702,6 +947,7 @@ int engine_track_remove (engine_t* e, int64_t id)
 
         ed.deleteTrack (t);
         e->trackIds.erase (id);
+        e->wantedInputs.erase (id);
         return ENGINE_OK;
     });
 }
@@ -788,6 +1034,102 @@ int engine_clip_remove (engine_t* e, int64_t id)
         c->removeFromParent();
         e->clipIds.erase (id);
         return ENGINE_OK;
+    });
+}
+
+static int writeJSON (engine* e, const juce::var& v, char* out, int32_t out_len);
+static juce::var toVar (const juce::StringArray& a);
+
+//==============================================================================
+int engine_track_set_input (engine_t* e, int64_t id, const engine_input_desc_t* d)
+{
+    if (d == nullptr || d->kind < ENGINE_INPUT_NONE || d->kind > ENGINE_INPUT_MIDI
+        || d->monitor < ENGINE_MONITOR_AUTO || d->monitor > ENGINE_MONITOR_ON)
+        return ENGINE_ERR_BAD_ARG;
+
+    if (d->kind != ENGINE_INPUT_NONE && (d->device == nullptr || *d->device == 0))
+        return ENGINE_ERR_BAD_ARG;
+
+    if (d->kind == ENGINE_INPUT_AUDIO && (d->first_channel < 0 || d->num_channels < 1 || d->num_channels > 2))
+        return ENGINE_ERR_BAD_ARG;
+
+    const auto device = d->device != nullptr ? juce::String::fromUTF8 (d->device) : juce::String();
+
+    return withEdit (e, [&] (te::Edit&) -> int
+    {
+        if (e->track (id) == nullptr)
+            return ENGINE_ERR_BAD_ARG;
+
+        if (d->kind == ENGINE_INPUT_NONE)
+        {
+            e->wantedInputs.erase (id);
+        }
+        else
+        {
+            auto& w = e->wantedInputs[id];   // keeps `armed`
+            w.kind = d->kind;
+            w.device = device;
+            w.first = d->kind == ENGINE_INPUT_AUDIO ? d->first_channel : 0;
+            w.count = d->kind == ENGINE_INPUT_AUDIO ? d->num_channels : 0;
+            w.monitor = d->monitor;
+        }
+
+        e->reconcileInputs();
+        return ENGINE_OK;
+    });
+}
+
+int engine_track_set_armed (engine_t* e, int64_t id, int32_t armed)
+{
+    return withEdit (e, [&] (te::Edit&) -> int
+    {
+        auto it = e->wantedInputs.find (id);
+
+        if (e->track (id) == nullptr || it == e->wantedInputs.end())
+            return ENGINE_ERR_BAD_ARG;   // nothing to arm without an input
+
+        it->second.armed = armed != 0;
+        e->reconcileInputs();
+        return ENGINE_OK;
+    });
+}
+
+int engine_list_inputs (engine_t* e, char* out, int32_t out_len)
+{
+    if (out == nullptr || out_len <= 0)
+        return ENGINE_ERR_BAD_ARG;
+
+    return onMessageThread (e, [&]() -> int
+    {
+        auto audio = new juce::DynamicObject();
+        audio->setProperty ("device", e->currentInputDeviceName());
+        juce::StringArray channels;
+
+        if (auto* dev = e->tracktionEngine->getDeviceManager().deviceManager.getCurrentAudioDevice())
+            if (e->currentInputDeviceName().isNotEmpty())
+                channels = dev->getInputChannelNames();
+
+        audio->setProperty ("channels", toVar (channels));
+
+        juce::StringArray midi;
+        for (auto& m : juce::MidiInput::getAvailableDevices())
+            midi.addIfNotAlreadyThere (m.name);
+
+        auto obj = new juce::DynamicObject();
+        obj->setProperty ("audio", juce::var (audio));
+        obj->setProperty ("midi", toVar (midi));
+        return writeJSON (e, juce::var (obj), out, out_len);
+    });
+}
+
+int engine_input_status (engine_t* e, char* out, int32_t out_len)
+{
+    if (out == nullptr || out_len <= 0)
+        return ENGINE_ERR_BAD_ARG;
+
+    return onMessageThread (e, [&]() -> int
+    {
+        return writeJSON (e, e->inputStatusVar(), out, out_len);
     });
 }
 

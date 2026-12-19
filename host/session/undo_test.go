@@ -203,7 +203,7 @@ func TestRandomEditsWithUndo(t *testing.T) {
 		}
 		slices.Sort(clips)
 		var cmd Command
-		switch rng.IntN(8) {
+		switch rng.IntN(10) {
 		case 0, 1:
 			cmd = Command{Type: "undo"}
 		case 2:
@@ -218,6 +218,17 @@ func TestRandomEditsWithUndo(t *testing.T) {
 			cmd = Command{Type: "addClip", TrackID: pick(tracks), Source: "audio/loop.wav", Start: ptr(rng.Float64() * 10)}
 		case 7:
 			cmd = Command{Type: "setClip", ClipID: pick(clips), TrackID: pick(tracks), Start: ptr(rng.Float64() * 10)}
+		case 8:
+			var in *project.Input
+			switch rng.IntN(3) {
+			case 0:
+				in = &project.Input{Kind: project.InputAudio, Device: "Mic", Channel: rng.IntN(2), Channels: 1 + rng.IntN(2)}
+			case 1:
+				in = &project.Input{Kind: project.InputMIDI, Device: "Keys", Monitor: project.MonitorOff}
+			}
+			cmd = Command{Type: "setTrackInput", TrackID: pick(tracks), Input: in}
+		case 9:
+			cmd = Command{Type: "armTrack", TrackID: pick(tracks), On: rng.IntN(3) > 0}
 		}
 		before := s.model
 		_, err := s.Apply(cmd)
@@ -228,6 +239,10 @@ func TestRandomEditsWithUndo(t *testing.T) {
 			}
 			if err == nil {
 				cur--
+			}
+		case cmd.Type == "armTrack":
+			if tr, _ := s.model.Track(cmd.TrackID); err == nil && cmd.On && (tr == nil || tr.Input == nil) {
+				t.Fatalf("step %d: armed track %d without an input", i, cmd.TrackID)
 			}
 		case cmd.Type == "redo":
 			if (err == nil) != (cur < len(past)-1) {

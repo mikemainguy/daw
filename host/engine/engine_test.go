@@ -484,3 +484,86 @@ func TestDevices(t *testing.T) {
 		t.Fatalf("a refused request changed the device: %+v", after)
 	}
 }
+
+// waitInput polls InputStatus until the track's input reaches want.
+func waitInput(t *testing.T, trackID int64, want string, timeout time.Duration) InputStatus {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	var last InputStatus
+	for time.Now().Before(deadline) {
+		st, err := eng.InputStatus()
+		must(t, err)
+		for _, s := range st {
+			if s.TrackID == trackID {
+				last = s
+				if s.State == want {
+					return s
+				}
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("track %d input: want %q, last %+v", trackID, want, last)
+	return last
+}
+
+func TestTrackInputs(t *testing.T) {
+	cur, err := eng.CurrentDevice()
+	must(t, err)
+	if cur.Input == "" {
+		// The default device setup opens the default input; make sure one is open.
+		must(t, eng.OpenDevice(DeviceSetup{Type: "CoreAudio", BufferSize: 128}))
+	}
+	ins, err := eng.Inputs()
+	must(t, err)
+	t.Logf("inputs: %+v", ins)
+	if ins.Audio.Device == "" || len(ins.Audio.Channels) == 0 {
+		t.Skip("no audio input device")
+	}
+	must(t, eng.BuildEdit(EditDesc{TempoBPM: 120, TimeSigNum: 4, TimeSigDen: 4, MasterGainDB: testMasterDB,
+		Tracks: []TrackDesc{{ID: 1}, {ID: 2}, {ID: 3}}}))
+
+	// Arming needs an input.
+	if err := eng.SetTrackArmed(1, true); !errors.Is(err, ErrBadArg) {
+		t.Fatalf("arm without input: %v", err)
+	}
+	// Overlapping groups: channel 1 mono on track 1, and (if there is one) 1+2 on track 2.
+	must(t, eng.SetTrackInput(1, InputDesc{Kind: InputAudio, Device: ins.Audio.Device, NumChannels: 1, Monitor: MonitorOff}))
+	if len(ins.Audio.Channels) >= 2 {
+		must(t, eng.SetTrackInput(2, InputDesc{Kind: InputAudio, Device: ins.Audio.Device, NumChannels: 2, Monitor: MonitorOff}))
+		waitInput(t, 2, "ready", 3*time.Second)
+	}
+	waitInput(t, 1, "ready", 3*time.Second)
+	must(t, eng.SetTrackArmed(1, true))
+	if s := waitInput(t, 1, "ready", time.Second); !s.Armed {
+		t.Fatalf("not armed: %+v", s)
+	}
+
+	// A device that is not connected stays wanted, as unavailable.
+	must(t, eng.SetTrackInput(3, InputDesc{Kind: InputAudio, Device: "No Such Mic 42", NumChannels: 1}))
+	waitInput(t, 3, "unavailable", time.Second)
+	must(t, eng.SetTrackInput(3, InputDesc{Kind: InputMIDI, Device: "No Such Keyboard 42"}))
+	waitInput(t, 3, "unavailable", time.Second)
+	if len(ins.MIDI) > 0 {
+		must(t, eng.SetTrackInput(3, InputDesc{Kind: InputMIDI, Device: ins.MIDI[0]}))
+		waitInput(t, 3, "ready", 3*time.Second)
+	}
+
+	// Clearing removes the entry; a rebuilt Edit forgets them all.
+	must(t, eng.SetTrackInput(3, InputDesc{Kind: InputNone}))
+	st, err := eng.InputStatus()
+	must(t, err)
+	for _, s := range st {
+		if s.TrackID == 3 {
+			t.Fatalf("cleared input still listed: %+v", s)
+		}
+	}
+	must(t, eng.BuildEdit(EditDesc{TempoBPM: 120, TimeSigNum: 4, TimeSigDen: 4, MasterGainDB: testMasterDB,
+		Tracks: []TrackDesc{{ID: 1}, {ID: 2}, {ID: 3}}}))
+	if st, _ := eng.InputStatus(); len(st) != 0 {
+		t.Fatalf("inputs survived BuildEdit: %+v", st)
+	}
+	if xr := xruns(t); xr > 0 {
+		t.Logf("xruns so far: %d", xr)
+	}
+}

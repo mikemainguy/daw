@@ -357,6 +357,86 @@ func (e *Engine) OpenDevice(d DeviceSetup) error {
 	return e.err(C.engine_open_device(e.h, &setup))
 }
 
+// InputKind is what a track records from.
+type InputKind int
+
+const (
+	InputNone  InputKind = C.ENGINE_INPUT_NONE
+	InputAudio InputKind = C.ENGINE_INPUT_AUDIO
+	InputMIDI  InputKind = C.ENGINE_INPUT_MIDI
+)
+
+// MonitorMode says when a track plays its live input.
+type MonitorMode int
+
+const (
+	MonitorAuto MonitorMode = C.ENGINE_MONITOR_AUTO // while armed
+	MonitorOff  MonitorMode = C.ENGINE_MONITOR_OFF
+	MonitorOn   MonitorMode = C.ENGINE_MONITOR_ON
+)
+
+// InputDesc is a track's input: channels [FirstChannel, FirstChannel+NumChannels)
+// of the audio input device named Device, or the MIDI input named Device.
+type InputDesc struct {
+	Kind         InputKind
+	Device       string
+	FirstChannel int // audio, 0-based
+	NumChannels  int // audio: 1 or 2
+	Monitor      MonitorMode
+}
+
+// Inputs is what can be recorded from now.
+type Inputs struct {
+	Audio struct {
+		Device   string   `json:"device"`   // the open input device; "" when none
+		Channels []string `json:"channels"` // its channel names
+	} `json:"audio"`
+	MIDI []string `json:"midi"`
+}
+
+// InputStatus says whether a track's input has taken effect.
+type InputStatus struct {
+	TrackID    int64  `json:"trackId"`
+	State      string `json:"state"` // ready | pending | unavailable
+	Armed      bool   `json:"armed"`
+	Monitoring bool   `json:"monitoring"`
+}
+
+// SetTrackInput sets (or with InputNone clears) a track's input. The engine
+// applies it in the background; see InputStatus.
+func (e *Engine) SetTrackInput(trackID int64, d InputDesc) error {
+	var dev *C.char
+	if d.Device != "" {
+		dev = C.CString(d.Device)
+		defer C.free(unsafe.Pointer(dev))
+	}
+	cd := C.engine_input_desc_t{
+		kind: C.int32_t(d.Kind), device: dev,
+		first_channel: C.int32_t(d.FirstChannel), num_channels: C.int32_t(d.NumChannels),
+		monitor: C.int32_t(d.Monitor),
+	}
+	return e.err(C.engine_track_set_input(e.h, C.int64_t(trackID), &cd))
+}
+
+// SetTrackArmed arms a track that has an input.
+func (e *Engine) SetTrackArmed(trackID int64, armed bool) error {
+	return e.err(C.engine_track_set_armed(e.h, C.int64_t(trackID), cbool(armed)))
+}
+
+// Inputs lists the open audio input's channels and the connected MIDI inputs.
+func (e *Engine) Inputs() (Inputs, error) {
+	var out Inputs
+	err := e.jsonCall(func(p *C.char, n C.int32_t) C.int { return C.engine_list_inputs(e.h, p, n) }, &out)
+	return out, err
+}
+
+// InputStatus reports every track that has an input.
+func (e *Engine) InputStatus() ([]InputStatus, error) {
+	var out []InputStatus
+	err := e.jsonCall(func(p *C.char, n C.int32_t) C.int { return C.engine_input_status(e.h, p, n) }, &out)
+	return out, err
+}
+
 // ReadMeters fills m. It never blocks on the message thread; ErrBusy means
 // state was being swapped and the caller should try again next tick.
 // Device fields are filled even when ErrNoEdit/ErrBusy is returned.

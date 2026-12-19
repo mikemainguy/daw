@@ -88,6 +88,7 @@ func main() {
 		srv.SetAudio(devices)
 		devices.SetListener(func(st audiodev.State) {
 			srv.SetAudioState(st)
+			sess.SetBuiltInOutput(audiodev.IsBuiltInSpeakers(st.Current.Output))
 			log.Printf("audio device: %s: %s (in: %s) %.0f Hz / %d", st.Current.Type, st.Current.Output,
 				st.Current.Input, st.Current.SampleRate, st.Current.BufferSize)
 			for _, w := range st.Warnings {
@@ -105,6 +106,7 @@ func main() {
 				log.Printf("import %s: %v", *file, err)
 			}
 		}
+		go srv.WatchInputs(ctx, eng, 250*time.Millisecond)
 		go func() {
 			if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				log.Printf("http: %v", err)

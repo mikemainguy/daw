@@ -24,6 +24,9 @@ type Engine struct {
 	Loop   [2]float64
 	Calls  []string
 	FailOn string // method name that returns an error
+	// Inputs and Armed mirror the shim's per-track input wishes.
+	Inputs map[int64]engine.InputDesc
+	Armed  map[int64]bool
 
 	mu        sync.Mutex // guards everything: the poller reads while edits write
 	available []engine.DeviceType
@@ -36,7 +39,8 @@ type Engine struct {
 
 // New returns an empty fake engine.
 func New() *Engine {
-	return &Engine{Tracks: map[int64]engine.TrackDesc{}, Clips: map[int64]engine.ClipDesc{}}
+	return &Engine{Tracks: map[int64]engine.TrackDesc{}, Clips: map[int64]engine.ClipDesc{},
+		Inputs: map[int64]engine.InputDesc{}, Armed: map[int64]bool{}}
 }
 
 // ErrRefused is what a method named in FailOn returns.
@@ -58,6 +62,7 @@ func (f *Engine) BuildEdit(d engine.EditDesc) error {
 		return err
 	}
 	f.Order, f.Tracks, f.Clips = nil, map[int64]engine.TrackDesc{}, map[int64]engine.ClipDesc{}
+	f.Inputs, f.Armed = map[int64]engine.InputDesc{}, map[int64]bool{} // a new Edit forgets inputs
 	f.Tempo = [3]float64{d.TempoBPM, float64(d.TimeSigNum), float64(d.TimeSigDen)}
 	f.Master = d.MasterGainDB
 	for _, t := range d.Tracks {
@@ -108,6 +113,8 @@ func (f *Engine) RemoveTrack(id int64) error {
 		return engine.ErrBadArg
 	}
 	delete(f.Tracks, id)
+	delete(f.Inputs, id)
+	delete(f.Armed, id)
 	f.Order = slices.DeleteFunc(f.Order, func(x int64) bool { return x == id })
 	for cid, c := range f.Clips {
 		if c.TrackID == id {
@@ -338,4 +345,53 @@ func (f *Engine) OpenDevice(d engine.DeviceSetup) error {
 	f.current = engine.DeviceInfo{Type: t.Type, Input: in, Output: out, SampleRate: sr, BufferSize: bs, OutputChannels: 2}
 	f.opens++
 	return nil
+}
+
+func (f *Engine) SetTrackInput(id int64, d engine.InputDesc) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.call("SetTrackInput"); err != nil {
+		return err
+	}
+	if _, ok := f.Tracks[id]; !ok {
+		return engine.ErrBadArg
+	}
+	if d.Kind == engine.InputNone {
+		delete(f.Inputs, id)
+		delete(f.Armed, id)
+		return nil
+	}
+	f.Inputs[id] = d
+	return nil
+}
+
+func (f *Engine) SetTrackArmed(id int64, armed bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.call("SetTrackArmed"); err != nil {
+		return err
+	}
+	if _, ok := f.Inputs[id]; !ok {
+		return engine.ErrBadArg
+	}
+	if armed {
+		f.Armed[id] = true
+	} else {
+		delete(f.Armed, id)
+	}
+	return nil
+}
+
+// InputsAndArmed returns copies of the input wishes and armed tracks.
+func (f *Engine) InputsAndArmed() (map[int64]engine.InputDesc, map[int64]bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	in, ar := map[int64]engine.InputDesc{}, map[int64]bool{}
+	for k, v := range f.Inputs {
+		in[k] = v
+	}
+	for k, v := range f.Armed {
+		ar[k] = v
+	}
+	return in, ar
 }

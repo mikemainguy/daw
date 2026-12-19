@@ -149,6 +149,46 @@ int engine_clip_add(engine_t*, const engine_clip_desc_t*);
 int engine_clip_set(engine_t*, const engine_clip_desc_t*);     /* move (incl. to another track), trim, gain */
 int engine_clip_remove(engine_t*, int64_t clip_id);
 
+/* Track inputs (any thread, marshalled).
+
+   A track records from one input: a mono channel or stereo pair of the open audio
+   input device, or a MIDI input device, both named as the devices list them. The
+   engine keeps each track's wanted input and applies it in the background, because
+   Tracktion builds input devices asynchronously: a call succeeds once the wish is
+   stored, and engine_input_status says whether it took effect. An input that is not
+   connected stays wanted and is applied when it appears. Wishes are dropped with
+   their track and by engine_build_edit (a new Edit may reuse IDs): set them again after it.
+
+   engine_list_inputs writes
+     {"audio":{"device":"..","channels":["..",..]},"midi":["..",..]}
+   engine_input_status writes one entry per track with a wanted input:
+     [{"trackId":1,"state":"ready"|"pending"|"unavailable","armed":true,"monitoring":false}, ..]
+   "pending" means the device exists and is being set up; "unavailable" that it is not connected. */
+enum engine_input_kind {
+    ENGINE_INPUT_NONE  = 0,
+    ENGINE_INPUT_AUDIO = 1,
+    ENGINE_INPUT_MIDI  = 2
+};
+
+enum engine_monitor_mode {
+    ENGINE_MONITOR_AUTO = 0,   /* monitor while armed */
+    ENGINE_MONITOR_OFF  = 1,
+    ENGINE_MONITOR_ON   = 2
+};
+
+typedef struct {
+    int32_t     kind;            /* engine_input_kind */
+    const char* device;          /* audio input device name, or MIDI input name */
+    int32_t     first_channel;   /* audio: 0-based channel in the device */
+    int32_t     num_channels;    /* audio: 1 or 2 */
+    int32_t     monitor;         /* engine_monitor_mode */
+} engine_input_desc_t;
+
+int engine_track_set_input(engine_t*, int64_t track_id, const engine_input_desc_t*);
+int engine_track_set_armed(engine_t*, int64_t track_id, int32_t armed);
+int engine_list_inputs(engine_t*, char* out, int32_t out_len);
+int engine_input_status(engine_t*, char* out, int32_t out_len);
+
 /* Transport (any thread, marshalled). */
 int engine_play(engine_t*);
 int engine_stop(engine_t*);

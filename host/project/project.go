@@ -80,7 +80,61 @@ type Track struct {
 	Pan    float64 `json:"pan"` // -1 (left) .. +1 (right)
 	Mute   bool    `json:"mute"`
 	Solo   bool    `json:"solo"`
-	Clips  []Clip  `json:"clips"` // any order; may overlap
+	Input  *Input  `json:"input,omitempty"` // what the track records from; nil: nothing
+	Clips  []Clip  `json:"clips"`           // any order; may overlap
+}
+
+// Input kinds.
+const (
+	InputAudio = "audio"
+	InputMIDI  = "midi"
+)
+
+// Monitor modes: when a track plays its live input.
+const (
+	MonitorAuto = "auto" // while armed (the default, also for "")
+	MonitorOff  = "off"
+	MonitorOn   = "on"
+)
+
+// Input is a track's recording source. Devices are named, not numbered, so a
+// project still finds its devices after they move to another port; one that is
+// not connected stays assigned and shows as unavailable.
+type Input struct {
+	Kind   string `json:"kind"`   // InputAudio or InputMIDI
+	Device string `json:"device"` // audio input device or MIDI input, as listed
+	// Audio only: channels [Channel, Channel+Channels) of the device, 0-based.
+	Channel  int    `json:"channel,omitempty"`
+	Channels int    `json:"channels,omitempty"` // 1 (mono) or 2 (stereo)
+	Monitor  string `json:"monitor,omitempty"`  // MonitorAuto (default), MonitorOff, MonitorOn
+}
+
+// Validate checks an input's fields (not whether its device exists).
+func (in Input) Validate() error {
+	if strings.TrimSpace(in.Device) == "" {
+		return errors.New("no device")
+	}
+	switch in.Kind {
+	case InputAudio:
+		if in.Channel < 0 || in.Channel > 255 {
+			return fmt.Errorf("channel %d outside 0..255", in.Channel)
+		}
+		if in.Channels != 1 && in.Channels != 2 {
+			return fmt.Errorf("%d channels: want 1 or 2", in.Channels)
+		}
+	case InputMIDI:
+		if in.Channel != 0 || in.Channels != 0 {
+			return errors.New("a MIDI input has no audio channels")
+		}
+	default:
+		return fmt.Errorf("unknown input kind %q", in.Kind)
+	}
+	switch in.Monitor {
+	case "", MonitorAuto, MonitorOff, MonitorOn:
+	default:
+		return fmt.Errorf("unknown monitor mode %q", in.Monitor)
+	}
+	return nil
 }
 
 // Clip plays [Offset, Offset+Length) of Source, starting at Start on the timeline.
@@ -123,6 +177,10 @@ func (p *Project) Clone() *Project {
 	c.Tracks = make([]Track, len(p.Tracks))
 	for i, t := range p.Tracks {
 		t.Clips = append([]Clip{}, t.Clips...)
+		if t.Input != nil {
+			in := *t.Input
+			t.Input = &in
+		}
 		c.Tracks[i] = t
 	}
 	return &c
@@ -236,6 +294,11 @@ func (p *Project) Validate() error {
 		}
 		if !inRange(t.Pan, -1, 1) {
 			bad("%s pan %v outside -1..1", tw, t.Pan)
+		}
+		if t.Input != nil {
+			if err := t.Input.Validate(); err != nil {
+				bad("%s input: %v", tw, err)
+			}
 		}
 		for _, c := range t.Clips {
 			cw := fmt.Sprintf("clip %d", c.ID)

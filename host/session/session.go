@@ -23,6 +23,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode"
 
 	"daw/engine"
@@ -45,6 +46,8 @@ type Engine interface {
 	SetLoopRange(startSec, endSec float64) error
 	SetLooping(on bool) error
 	AudioFileInfo(path string) (engine.AudioInfo, error)
+	SetTrackInput(trackID int64, d engine.InputDesc) error
+	SetTrackArmed(trackID int64, armed bool) error
 }
 
 // Info is the session-level state clients show besides the project itself.
@@ -58,6 +61,10 @@ type Info struct {
 	CanRedo   bool   `json:"canRedo"`
 	UndoLabel string `json:"undoLabel,omitempty"` // e.g. "Set Clip"
 	RedoLabel string `json:"redoLabel,omitempty"`
+
+	// Armed lists the tracks armed to record, in track order. Arming is session
+	// state: not an edit, not saved, and cleared when a track loses its input.
+	Armed []int64 `json:"armed"`
 }
 
 // maxHistory bounds the undo stack; models share nothing, so each step costs a
@@ -93,6 +100,13 @@ type Session struct {
 
 	audioHook func(*project.Audio)
 
+	armed map[int64]bool
+	// The output is the computer's own speakers, where auto monitoring of audio
+	// is off: builtInOutput is the latest news (set without the lock),
+	// appliedBuiltIn what the engine's inputs were last sent with.
+	builtInOutput  atomic.Bool
+	appliedBuiltIn bool
+
 	undo, redo []step
 	gesture    string           // gesture of the last edit; equal ones coalesce
 	saved      *project.Project // the model as last saved/opened; Dirty is model != saved
@@ -100,8 +114,9 @@ type Session struct {
 
 // New starts an untitled empty project.
 func New(eng Engine) (*Session, error) {
-	s := &Session{eng: eng}
+	s := &Session{eng: eng, armed: map[int64]bool{}}
 	s.info.Looping = true
+	s.info.Armed = []int64{}
 	if err := s.newProject("Untitled"); err != nil {
 		return nil, err
 	}
@@ -189,6 +204,8 @@ func (s *Session) Apply(c Command) (Result, error) {
 		s.info.Looping = c.On
 		s.publishInfo()
 		return Result{}, nil
+	case "armTrack":
+		return Result{}, s.arm(c.TrackID, c.On)
 	case "undo":
 		return Result{}, s.travel(&s.undo, &s.redo, "undo")
 	case "redo":
@@ -265,6 +282,7 @@ func (s *Session) transition(next *project.Project) (*Patch, error) {
 	prev := s.model
 	s.model = next
 	s.audioChanged(prev.Audio, next.Audio)
+	s.pruneArmed()
 	return patch, nil
 }
 
@@ -321,7 +339,8 @@ func (s *Session) publishInfo() {
 
 // install replaces the whole session: model, bundle and engine Edit.
 func (s *Session) install(p *project.Project, dir string, untitled bool) error {
-	if err := s.eng.BuildEdit(editDesc(p, dir)); err != nil {
+	s.armed = map[int64]bool{}
+	if err := s.buildEdit(p, dir); err != nil {
 		return err
 	}
 	if s.model != nil && s.info.Untitled && s.info.Path != dir {
@@ -333,6 +352,7 @@ func (s *Session) install(p *project.Project, dir string, untitled bool) error {
 	}
 	s.model, s.saved = p, p
 	s.audioChanged(prevAudio, p.Audio)
+	s.pruneArmed()
 	s.undo, s.redo, s.gesture = nil, nil, ""
 	s.refreshHistoryInfo()
 	s.info.Path, s.info.Untitled, s.info.Dirty = dir, untitled, false
@@ -449,7 +469,7 @@ func (s *Session) repointClips() {
 		for _, c := range t.Clips {
 			d := clipDesc(&c, t.ID, s.info.Path)
 			if s.eng.RemoveClip(c.ID) != nil || s.eng.AddClip(d) != nil {
-				_ = s.eng.BuildEdit(editDesc(s.model, s.info.Path))
+				_ = s.buildEdit(s.model, s.info.Path)
 				s.syncLoop(s.model.Length())
 				return
 			}
@@ -486,6 +506,136 @@ func editDesc(p *project.Project, dir string) engine.EditDesc {
 		for _, c := range t.Clips {
 			d.Clips = append(d.Clips, clipDesc(&c, t.ID, dir))
 		}
+	}
+	return d
+}
+
+// buildEdit replaces the engine's Edit with p, then gives its tracks their
+// inputs and arm state (a new Edit starts with none).
+func (s *Session) buildEdit(p *project.Project, dir string) error {
+	if err := s.eng.BuildEdit(editDesc(p, dir)); err != nil {
+		return err
+	}
+	return s.applyInputs(p)
+}
+
+// applyInputs sends every track's input and arm state.
+func (s *Session) applyInputs(p *project.Project) error {
+	for i := range p.Tracks {
+		t := &p.Tracks[i]
+		if t.Input == nil {
+			continue
+		}
+		if err := s.eng.SetTrackInput(t.ID, inputDesc(t.Input, s.appliedBuiltIn)); err != nil {
+			return err
+		}
+		if s.armed[t.ID] {
+			if err := s.eng.SetTrackArmed(t.ID, true); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// arm arms or disarms a track; only a track with an input can be armed.
+func (s *Session) arm(id int64, on bool) error {
+	t, _ := s.model.Track(id)
+	if t == nil {
+		return errNoTrack(id)
+	}
+	if on && t.Input == nil {
+		return fmt.Errorf("track %d has no input to record from", id)
+	}
+	if s.armed[id] == on {
+		return nil
+	}
+	if err := s.eng.SetTrackArmed(id, on); err != nil {
+		return err
+	}
+	if on {
+		s.armed[id] = true
+	} else {
+		delete(s.armed, id)
+	}
+	s.refreshArmedInfo()
+	s.publishInfo()
+	return nil
+}
+
+// pruneArmed disarms tracks that are gone or lost their input (the engine has
+// already dropped them) and refreshes Info.Armed.
+func (s *Session) pruneArmed() {
+	for id := range s.armed {
+		if t, _ := s.model.Track(id); t == nil || t.Input == nil {
+			delete(s.armed, id)
+		}
+	}
+	s.refreshArmedInfo()
+}
+
+func (s *Session) refreshArmedInfo() {
+	s.info.Armed = []int64{}
+	for _, t := range s.model.Tracks {
+		if s.armed[t.ID] {
+			s.info.Armed = append(s.info.Armed, t.ID)
+		}
+	}
+}
+
+// SetBuiltInOutput tells the session whether the output device is the
+// computer's own speakers, where automatic monitoring of a microphone would feed
+// back. It may be called with the session lock held (the device listener runs
+// inside the audio hook), so the inputs are re-sent from another goroutine.
+func (s *Session) SetBuiltInOutput(on bool) {
+	s.builtInOutput.Store(on)
+	go s.syncMonitoring()
+}
+
+// syncMonitoring re-sends the inputs whose monitoring depends on the output.
+func (s *Session) syncMonitoring() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	on := s.builtInOutput.Load()
+	if s.appliedBuiltIn == on {
+		return
+	}
+	s.appliedBuiltIn = on
+	for i := range s.model.Tracks {
+		t := &s.model.Tracks[i]
+		if t.Input != nil && t.Input.Kind == project.InputAudio && (t.Input.Monitor == "" || t.Input.Monitor == project.MonitorAuto) {
+			_ = s.eng.SetTrackInput(t.ID, inputDesc(t.Input, on))
+		}
+	}
+}
+
+// inputDesc maps a model input to the engine's. Automatic monitoring means
+// "while armed" for audio, except on the computer's own speakers (feedback);
+// MIDI makes no feedback and is useless unheard, so it always monitors.
+func inputDesc(in *project.Input, builtInOutput bool) engine.InputDesc {
+	if in == nil {
+		return engine.InputDesc{Kind: engine.InputNone}
+	}
+	d := engine.InputDesc{Device: in.Device, FirstChannel: in.Channel, NumChannels: in.Channels}
+	auto := in.Monitor == "" || in.Monitor == project.MonitorAuto
+	switch in.Kind {
+	case project.InputMIDI:
+		d.Kind, d.FirstChannel, d.NumChannels = engine.InputMIDI, 0, 0
+		d.Monitor = engine.MonitorOn
+		if in.Monitor == project.MonitorOff {
+			d.Monitor = engine.MonitorOff
+		}
+		return d
+	default:
+		d.Kind = engine.InputAudio
+	}
+	switch {
+	case in.Monitor == project.MonitorOn:
+		d.Monitor = engine.MonitorOn
+	case in.Monitor == project.MonitorOff || (auto && builtInOutput):
+		d.Monitor = engine.MonitorOff
+	default:
+		d.Monitor = engine.MonitorAuto
 	}
 	return d
 }

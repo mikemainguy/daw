@@ -37,6 +37,7 @@ type Command struct {
 	Den     *int           `json:"den,omitempty"`
 	On      bool           `json:"on,omitempty"`
 	Audio   *project.Audio `json:"audio,omitempty"`
+	Input   *project.Input `json:"input,omitempty"`
 }
 
 type editFunc func(s *Session, p *project.Project, c Command) (Result, error)
@@ -97,6 +98,20 @@ var edits = map[string]editFunc{
 		set(&t.Pan, c.Pan)
 		set(&t.Mute, c.Mute)
 		set(&t.Solo, c.Solo)
+		return Result{}, nil
+	},
+	// setTrackInput {trackId, input?}: what the track records from; no input
+	// clears it (and disarms the track).
+	"setTrackInput": func(_ *Session, p *project.Project, c Command) (Result, error) {
+		t, _ := p.Track(c.TrackID)
+		if t == nil {
+			return Result{}, errNoTrack(c.TrackID)
+		}
+		t.Input = nil
+		if c.Input != nil {
+			in := *c.Input
+			t.Input = &in
+		}
 		return Result{}, nil
 	},
 	// addClip {trackId, source, start?, offset?, length?, gainDb?, name?}

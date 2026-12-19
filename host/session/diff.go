@@ -90,7 +90,7 @@ func Diff(a, b *project.Project) *Patch {
 // returns the error; the caller then keeps a.
 func (s *Session) reconcile(a, b *project.Project) error {
 	if err := s.applyDiff(a, b); err != nil {
-		_ = s.eng.BuildEdit(editDesc(a, s.info.Path))
+		_ = s.buildEdit(a, s.info.Path)
 		s.syncLoop(a.Length())
 		return err
 	}
@@ -225,7 +225,22 @@ func (s *Session) applyDiff(a, b *project.Project) error {
 			}
 		}
 	}
+	// 7. Inputs on added tracks and changed inputs (removed tracks took theirs along).
+	for i := range b.Tracks {
+		t := &b.Tracks[i]
+		o := inA[t.ID]
+		if (o == nil && t.Input == nil) || (o != nil && sameInput(o.Input, t.Input)) {
+			continue
+		}
+		if err := e.SetTrackInput(t.ID, inputDesc(t.Input, s.appliedBuiltIn)); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+func sameInput(a, b *project.Input) bool {
+	return (a == nil && b == nil) || (a != nil && b != nil && *a == *b)
 }
 
 // Compile-time check that the real bridge satisfies Engine.
