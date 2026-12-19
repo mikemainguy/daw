@@ -51,8 +51,22 @@ func (s *Session) record() error {
 	if err := s.eng.SetRecordFolder(dir); err != nil {
 		return err
 	}
-	if err := s.eng.Record(); err != nil {
+	// The tracks this pass records onto must be on disk if the daw dies mid-take.
+	if err := s.flushAutosaveLocked(); err != nil {
+		return fmt.Errorf("record: autosave: %w", err)
+	}
+	startSec, err := s.eng.Record()
+	if err != nil {
 		return err
+	}
+	j := project.Journal{Started: time.Now(), StartSec: startSec}
+	for _, id := range withAudio {
+		if s.armed[id] {
+			j.Tracks = append(j.Tracks, id)
+		}
+	}
+	if err := project.WriteJournal(s.info.Path, j); err != nil {
+		log.Printf("record: journal: %v (a crash now would lose this take)", err)
 	}
 	s.recordDir, s.takes = dir, nil
 	s.info.Recording, s.info.RecordError = true, ""
@@ -108,6 +122,11 @@ func (s *Session) pollRecording() error {
 	}
 	s.recording.Store(false)
 	_ = s.eng.SetLooping(s.info.Looping) // the engine turned it off for the pass
+	defer func() {
+		if err := project.RemoveJournal(s.info.Path); err != nil {
+			log.Printf("record: %v", err)
+		}
+	}()
 	if len(takes) == 0 {
 		s.publishInfo()
 		return nil

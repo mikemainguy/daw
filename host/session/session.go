@@ -18,12 +18,14 @@ package session
 import (
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unicode"
 
 	"daw/engine"
@@ -49,8 +51,9 @@ type Engine interface {
 	SetTrackInput(trackID int64, d engine.InputDesc) error
 	SetTrackArmed(trackID int64, armed bool) error
 	SetRecordFolder(dir string) error
-	Record() error
+	Record() (startSec float64, err error)
 	PollRecording() (engine.RecordState, error)
+	EffectTypes() ([]engine.EffectType, error)
 }
 
 // Info is the session-level state clients show besides the project itself.
@@ -72,6 +75,9 @@ type Info struct {
 	Recording bool `json:"recording"`
 	// RecordError says why the last pass went wrong; cleared by the next one.
 	RecordError string `json:"recordError,omitempty"`
+	// Notice reports what was recovered after the daw stopped unexpectedly
+	// (iss-4htgmd9); cleared when another project opens.
+	Notice string `json:"notice,omitempty"`
 }
 
 // maxHistory bounds the undo stack; models share nothing, so each step costs a
@@ -108,6 +114,12 @@ type Session struct {
 	audioHook func(*project.Audio)
 	// inputsHook gets the audio input devices the tracks name; inputDevs is the last list sent.
 	inputsHook func([]string)
+	// effectTypes is the engine's effect catalogue (fixed for the process).
+	effectTypes []engine.EffectType
+	// Crash safety (recovery.go).
+	autoTimer  *time.Timer                     // a pending autosave
+	statePath  string                          // remembers the open bundle across restarts
+	repairTake func(path string) (bool, error) // project.RepairWAV; tests swap it
 	inputDevs  []string
 
 	armed map[int64]bool
@@ -130,7 +142,12 @@ type Session struct {
 
 // New starts an untitled empty project.
 func New(eng Engine) (*Session, error) {
-	s := &Session{eng: eng, armed: map[int64]bool{}}
+	s := &Session{eng: eng, armed: map[int64]bool{}, repairTake: project.RepairWAV}
+	fx, err := eng.EffectTypes()
+	if err != nil {
+		return nil, fmt.Errorf("effect types: %w", err)
+	}
+	s.effectTypes = fx
 	s.info.Looping = true
 	s.info.Armed = []int64{}
 	if err := s.newProject("Untitled"); err != nil {
@@ -243,6 +260,7 @@ var ErrRecording = errors.New("not while recording")
 // rebuilds the engine's graph, moves the timeline or changes inputs.
 var whileRecording = map[string]bool{
 	"record": true, "saveProject": true, "setTrack": true, "setMaster": true, "renameProject": true,
+	"setTrackEffects": true, // values and bypass only; see setTrackEffects
 }
 
 // Apply runs one command. Edits that fail change nothing.
@@ -360,6 +378,7 @@ func (s *Session) transition(next *project.Project) (*Patch, error) {
 // publishEdit stamps and sends a model patch with fresh info.
 func (s *Session) publishEdit(patch *Patch) {
 	s.info.Dirty = s.model != s.saved
+	s.autosaveLater()
 	s.version++
 	s.refreshHistoryInfo()
 	info := s.info
@@ -414,9 +433,14 @@ func (s *Session) install(p *project.Project, dir string, untitled bool) error {
 	if err := s.buildEdit(p, dir); err != nil {
 		return err
 	}
-	if s.model != nil && s.info.Untitled && s.info.Path != dir {
-		removeUntitled(s.info.Path) // its unsaved edits are abandoned
+	if s.model != nil && s.info.Path != dir {
+		if s.info.Untitled {
+			removeUntitled(s.info.Path) // its unsaved edits are abandoned
+		} else if err := s.flushAutosaveLocked(); err != nil {
+			log.Printf("autosave: %v", err) // unsaved edits stay recoverable
+		}
 	}
+	s.info.Notice = ""
 	var prevAudio *project.Audio
 	if s.model != nil {
 		prevAudio = s.model.Audio
@@ -428,6 +452,7 @@ func (s *Session) install(p *project.Project, dir string, untitled bool) error {
 	s.undo, s.redo, s.gesture = nil, nil, ""
 	s.refreshHistoryInfo()
 	s.info.Path, s.info.Untitled, s.info.Dirty = dir, untitled, false
+	s.writeStateLocked()
 	s.syncLoop(p.Length())
 	s.version++
 	s.publish(s.snapshotLocked())
@@ -454,11 +479,7 @@ func (s *Session) openProject(dir string) error {
 	if err != nil {
 		return err
 	}
-	p, err := project.Open(dir)
-	if err != nil {
-		return err // includes *project.MissingAudioError; relinking is future work
-	}
-	return s.install(p, dir, false)
+	return s.openBundle(dir, false)
 }
 
 func (s *Session) save() error {
@@ -470,6 +491,9 @@ func (s *Session) save() error {
 	}
 	s.saved = s.model
 	s.info.Dirty = false
+	if err := s.flushAutosaveLocked(); err != nil {
+		log.Printf("autosave: %v", err)
+	}
 	s.publishInfo()
 	return nil
 }
@@ -507,8 +531,14 @@ func (s *Session) saveAs(dest string) error {
 		s.repointClips()
 		if wasUntitled {
 			removeUntitled(old)
+		} else if err := project.RemoveAutosave(old); err != nil {
+			log.Printf("autosave: %v", err) // those changes are saved in dest now
 		}
 	}
+	if err := s.flushAutosaveLocked(); err != nil {
+		log.Printf("autosave: %v", err)
+	}
+	s.writeStateLocked()
 	s.publishInfo()
 	return nil
 }
@@ -713,7 +743,16 @@ func inputDesc(in *project.Input, builtInOutput bool) engine.InputDesc {
 }
 
 func trackDesc(t *project.Track) engine.TrackDesc {
-	return engine.TrackDesc{ID: t.ID, GainDB: float32(t.GainDB), Pan: float32(t.Pan), Mute: t.Mute, Solo: t.Solo}
+	d := engine.TrackDesc{ID: t.ID, GainDB: float32(t.GainDB), Pan: float32(t.Pan), Mute: t.Mute, Solo: t.Solo}
+	for _, e := range t.Effects {
+		d.Effects = append(d.Effects, engine.EffectDesc{ID: e.ID, Type: e.Type, Bypass: e.Bypass, Params: e.Params})
+	}
+	return d
+}
+
+// EffectTypes is the effect catalogue tracks can use.
+func (s *Session) EffectTypes() []engine.EffectType {
+	return slices.Clone(s.effectTypes)
 }
 
 func clipDesc(c *project.Clip, trackID int64, dir string) engine.ClipDesc {

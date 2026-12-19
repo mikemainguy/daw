@@ -62,6 +62,7 @@ export function App() {
   const { project, info, status } = session;
   const stats = useStats();
   const [path, setPath] = useState("");
+  const [dismissed, setDismissed] = useState<string | undefined>();
   const [playing, setPlaying] = useState(false);
   const masterGesture = useRef<string | undefined>(undefined);
   const [showAudio, setShowAudio] = useState(false);
@@ -164,6 +165,14 @@ export function App() {
 
       {session.error && <div className="error">{session.error}</div>}
       {info?.recordError && <div className="error">{info.recordError}</div>}
+      {info?.notice && info.notice !== dismissed && (
+        <div className="notice">
+          <span>{info.notice} Undo removes what was recovered.</span>
+          <button className="link" onClick={() => setDismissed(info.notice)}>
+            Dismiss
+          </button>
+        </div>
+      )}
       {showAudio && status?.audio && (
         <AudioSettings state={status.audio} project={project?.audio ?? null} onClose={closeAudio} />
       )}

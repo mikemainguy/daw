@@ -39,6 +39,8 @@ button:hover:not(:disabled) { border-color: var(--accent); }
 button:disabled, input:disabled { opacity: 0.45; cursor: default; }
 
 .error { padding: 8px 16px; background: #3a1d22; color: #ffb4b4; border-bottom: 1px solid var(--border); }
+.notice { display: flex; gap: 12px; align-items: baseline; padding: 8px 16px; background: #1d2b3a; color: #b4d4ff; border-bottom: 1px solid var(--border); }
+.notice span { flex: 1; }
 
 .transport {
   display: flex; align-items: center; gap: 12px;
@@ -76,7 +78,7 @@ footer {
 .title .muted, .tempo { color: var(--muted); font-weight: 400; }
 
 /* interim multitrack view */
-.tracks { display: grid; grid-template-columns: 180px 1fr; height: 100%; overflow-y: auto; }
+.tracks { display: grid; grid-template-columns: 220px 1fr; height: 100%; overflow-y: auto; }
 .heads { border-right: 1px solid var(--border); }
 .head, .lane { height: 64px; border-bottom: 1px solid var(--border); box-sizing: border-box; }
 .head { padding: 6px 8px; display: flex; flex-direction: column; gap: 6px; }
@@ -116,3 +118,34 @@ button.link { background: none; border: none; padding: 0; color: var(--muted); t
 .transport .rec { color: #f7768e; }
 .transport .rec.on { background: #f7768e; color: #111; animation: recpulse 1s ease-in-out infinite alternate; }
 @keyframes recpulse { from { opacity: 1; } to { opacity: 0.6; } }
+
+/* effects (iss-adsvbwr) */
+.head .fxbtn { height: 20px; padding: 0 5px; flex: none; font-size: 11px; color: var(--muted); }
+.head .fxbtn.has { color: #bb9af7; border-color: #bb9af7; }
+.head .fxbtn.open { background: #bb9af7; color: #111; }
+.fx-panel { position: fixed; right: 16px; top: 64px; width: 340px; max-height: calc(100vh - 96px); overflow: auto; z-index: 5;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; box-shadow: 0 12px 40px rgba(0,0,0,.5); }
+.fx-head { display: flex; align-items: center; }
+.fx-head h3 { font-size: 14px; margin: 0 auto 0 0; }
+.fx-head .x { width: 22px; height: 22px; padding: 0; }
+.fx-note, .fx-empty { color: var(--muted); font-size: 11px; margin: 4px 0 8px; }
+.fx { border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; margin-bottom: 8px; background: var(--bg); }
+.fx.bypassed { opacity: 0.55; }
+.fx.dragging { outline: 1px dashed #bb9af7; }
+.fx-row { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+.fx-row .grip { cursor: grab; color: var(--muted); padding: 2px 4px; margin-left: -4px; }
+.fx-row .grip.off { cursor: not-allowed; opacity: 0.4; }
+.fx-row .grip:hover { color: var(--text); }
+.fx-row .fx-name { flex: 1; }
+.fx-row .bypass { height: 20px; padding: 0 6px; font-size: 11px; }
+.fx-row .bypass.on { background: #9ece6a; color: #111; }
+.fx-row .x { width: 20px; height: 20px; padding: 0; }
+.knobs { display: flex; flex-wrap: wrap; gap: 4px 6px; margin-top: 6px; }
+.knob { width: 58px; text-align: center; font-size: 10px; user-select: none; }
+.knob svg { cursor: ns-resize; touch-action: none; }
+.knob .track { fill: none; stroke: #2a2f45; stroke-width: 3; stroke-linecap: round; }
+.knob .fill { fill: none; stroke: #bb9af7; stroke-width: 3; stroke-linecap: round; }
+.knob .pointer { stroke: var(--text); stroke-width: 2; stroke-linecap: round; }
+.knob-name { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.knob-value { font-variant-numeric: tabular-nums; }
+.fx-add { width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 4px; padding: 4px 6px; font: inherit; font-size: 12px; }

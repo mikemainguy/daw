@@ -35,8 +35,17 @@ export type Track = {
   mute: boolean;
   solo: boolean;
   input?: Input;
+  /** processes the track in order, before gain/pan; takes are recorded dry */
+  effects?: Effect[];
   clips: Clip[];
 };
+
+/** One effect on a track. id 0 in a command: a new effect (the server assigns one). */
+export type Effect = { id: number; type: string; bypass?: boolean; params?: Record<string, number> };
+
+/** From GET /api/effects. */
+export type EffectParam = { id: string; name: string; min: number; max: number; default: number; unit: string };
+export type EffectType = { type: string; name: string; params: EffectParam[] };
 
 export type Project = {
   schemaVersion: number;
@@ -105,6 +114,8 @@ export type Info = {
   recording: boolean;
   /** why the last record pass went wrong; cleared by the next one */
   recordError?: string;
+  /** what was recovered after the daw stopped unexpectedly */
+  notice?: string;
 };
 
 export type Snapshot = { type: "project"; version: number; info: Info; project: Project };
@@ -197,6 +208,7 @@ export type Command =
   | { type: "moveTrack"; trackId: number; index: number }
   | { type: "setTrackInput"; trackId: number; input?: Input }
   | { type: "armTrack"; trackId: number; on: boolean }
+  | ({ type: "setTrackEffects"; trackId: number; effects: Effect[] } & Gesture)
   | ({
       type: "setTrack";
       trackId: number;

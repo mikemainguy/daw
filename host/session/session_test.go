@@ -633,3 +633,83 @@ func TestInputsHook(t *testing.T) {
 		t.Fatalf("hook calls %q, want %q", got, want)
 	}
 }
+
+// TestTrackEffects: the chain is checked against the catalogue, new effects get
+// ids, knob drags are one undo step, and a record pass allows only value and
+// bypass changes (iss-adsvbwr).
+func TestTrackEffects(t *testing.T) {
+	s, f, c := newSession(t)
+	tr := apply(t, s, Command{Type: "addTrack"}).TrackID
+	set := func(fx []project.Effect, gesture string) error {
+		_, err := s.Apply(Command{Type: "setTrackEffects", TrackID: tr, Effects: fx, Gesture: gesture})
+		return err
+	}
+	must(t, set([]project.Effect{{Type: "reverb", Params: map[string]float64{"room": 500}}, {Type: "delay"}}, ""))
+	fx := s.model.Tracks[0].Effects
+	if len(fx) != 2 || fx[0].ID == 0 || fx[1].ID == 0 || fx[0].ID == fx[1].ID || fx[0].Params["room"] != 100 {
+		t.Fatalf("chain %+v", fx)
+	}
+	checkAll(t, s, f, c)
+	if got := f.Tracks[tr].Effects; len(got) != 2 || got[0].Type != "reverb" || got[0].ID != fx[0].ID {
+		t.Fatalf("engine chain %+v", got)
+	}
+
+	for _, bad := range [][]project.Effect{
+		{{Type: "fuzz"}},
+		{{Type: "reverb", Params: map[string]float64{"nope": 1}}},
+		{{ID: fx[0].ID, Type: "reverb"}, {ID: fx[0].ID, Type: "delay"}},
+		{{ID: 999999, Type: "reverb"}},
+	} {
+		if err := set(bad, ""); err == nil {
+			t.Errorf("accepted %+v", bad)
+		}
+	}
+
+	// A knob drag: many values, one undo step.
+	undo := len(s.undo)
+	for _, v := range []float64{10, 20, 30} {
+		chain := cloneFx(s.model.Tracks[0].Effects)
+		chain[0].Params["wet"] = v
+		must(t, set(chain, "knob-1"))
+	}
+	if len(s.undo) != undo+1 || s.model.Tracks[0].Effects[0].Params["wet"] != 30 || f.Tracks[tr].Effects[0].Params["wet"] != 30 {
+		t.Fatalf("drag: %d undo steps, chain %+v", len(s.undo)-undo, s.model.Tracks[0].Effects)
+	}
+	apply(t, s, Command{Type: "undo"})
+	if _, ok := s.model.Tracks[0].Effects[0].Params["wet"]; ok {
+		t.Fatal("undo kept the dragged value")
+	}
+	checkAll(t, s, f, c)
+
+	// Recording: bypass and values change; the chain's shape does not.
+	mic := project.Input{Kind: project.InputAudio, Device: "Yeti", Channels: 1}
+	apply(t, s, Command{Type: "setTrackInput", TrackID: tr, Input: &mic})
+	apply(t, s, Command{Type: "record"})
+	chain := cloneFx(s.model.Tracks[0].Effects)
+	chain[1].Bypass = true
+	chain[0].Params["room"] = 40
+	must(t, set(chain, ""))
+	for _, shape := range [][]project.Effect{chain[:1], {chain[1], chain[0]}, append(cloneFx(chain), project.Effect{Type: "delay"})} {
+		if err := set(shape, ""); !errors.Is(err, ErrRecording) {
+			t.Errorf("reshaped while recording: %v", err)
+		}
+	}
+	must(t, f.Stop())
+	must(t, s.pollRecording())
+	must(t, set(nil, ""))
+	if len(s.model.Tracks[0].Effects) != 0 || len(f.Tracks[tr].Effects) != 0 {
+		t.Fatal("chain not cleared")
+	}
+	checkAll(t, s, f, c)
+}
+
+func cloneFx(fx []project.Effect) []project.Effect {
+	out := make([]project.Effect, len(fx))
+	for i, e := range fx {
+		out[i] = e.Clone()
+		if out[i].Params == nil {
+			out[i].Params = map[string]float64{}
+		}
+	}
+	return out
+}

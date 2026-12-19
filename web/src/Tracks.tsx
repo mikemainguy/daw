@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { fetchPeaks, type Clip, type Input, type Peaks, type Project, type Track } from "./protocol";
 import { session } from "./session";
+import { EffectsPanel } from "./Effects";
 
 // Interim multitrack view: one row per track (header with mute/solo and a live
 // meter, lane with clip waveforms on a shared timeline), playhead, click to seek.
@@ -24,6 +25,8 @@ export function Tracks({ project }: { project: Project }) {
   const headRef = useRef<HTMLCanvasElement>(null);
   const meterRefs = useRef(new Map<number, HTMLCanvasElement>());
   const span = Math.max(10, projectLength(project) * 1.05);
+  const [fxTrack, setFxTrack] = useState<number | null>(null);
+  const fxOpen = project.tracks.find((t) => t.id === fxTrack);
 
   // One rAF loop paints the playhead and every track meter.
   useEffect(() => {
@@ -113,6 +116,13 @@ export function Tracks({ project }: { project: Project }) {
                 S
               </button>
               <ArmButton track={t} />
+              <button
+                className={`fxbtn ${t.effects?.length ? "has" : ""} ${fxTrack === t.id ? "open" : ""}`}
+                title={t.effects?.length ? t.effects.map((e) => e.type).join(" → ") : "Effects"}
+                onClick={() => setFxTrack(fxTrack === t.id ? null : t.id)}
+              >
+                FX{t.effects?.length ? ` ${t.effects.length}` : ""}
+              </button>
               <canvas
                 className="tmeter"
                 ref={(el) => {
@@ -137,6 +147,7 @@ export function Tracks({ project }: { project: Project }) {
         ))}
         <canvas className="playhead" ref={headRef} />
       </div>
+      {fxOpen && <EffectsPanel track={fxOpen} onClose={() => setFxTrack(null)} />}
     </div>
   );
 }

@@ -277,6 +277,10 @@ func TestEditSequenceOverWebSocket(t *testing.T) {
 		}
 		c.mu.Unlock()
 	}
+	var fx []engine.EffectType
+	if err := json.NewDecoder(h.get("/api/effects").Body).Decode(&fx); err != nil || len(fx) == 0 || len(fx[0].Params) == 0 {
+		t.Fatalf("effect types %+v: %v", fx, err)
+	}
 	p := snap.Project
 	if p.TempoBPM != 101 || p.TimeSig != (project.TimeSig{Num: 7, Den: 8}) || p.Master.GainDB != -3 ||
 		len(p.Tracks) != 2 || p.Tracks[0].Name != "drums" || p.Tracks[1].ID != int64(keys) ||

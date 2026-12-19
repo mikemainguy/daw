@@ -204,7 +204,7 @@ func TestRandomEditsWithUndo(t *testing.T) {
 		}
 		slices.Sort(clips)
 		var cmd Command
-		switch rng.IntN(11) {
+		switch rng.IntN(12) {
 		case 0, 1:
 			cmd = Command{Type: "undo"}
 		case 2:
@@ -232,6 +232,26 @@ func TestRandomEditsWithUndo(t *testing.T) {
 			cmd = Command{Type: "armTrack", TrackID: pick(tracks), On: rng.IntN(3) > 0}
 		case 10:
 			cmd = Command{Type: "record"} // a whole pass: record, stop, takes become clips
+		case 11:
+			// Keep, drop or reorder the track's effects, add one, and change a value.
+			id := pick(tracks)
+			var fx []project.Effect
+			if tr, _ := s.model.Track(id); tr != nil {
+				fx = cloneFx(tr.Effects)
+			}
+			rng.Shuffle(len(fx), func(i, j int) { fx[i], fx[j] = fx[j], fx[i] })
+			if len(fx) > 0 && rng.IntN(3) == 0 {
+				fx = fx[1:]
+			}
+			if rng.IntN(2) == 0 {
+				fx = append(fx, project.Effect{Type: []string{"reverb", "delay"}[rng.IntN(2)], Params: map[string]float64{}})
+			}
+			if len(fx) > 0 {
+				e := &fx[rng.IntN(len(fx))]
+				e.Bypass = rng.IntN(2) == 0
+				e.Params[map[string]string{"reverb": "room", "delay": "mix"}[e.Type]] = float64(rng.IntN(100))
+			}
+			cmd = Command{Type: "setTrackEffects", TrackID: id, Effects: fx}
 		}
 		before := s.model
 		_, err := s.Apply(cmd)

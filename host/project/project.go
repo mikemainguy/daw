@@ -10,6 +10,7 @@ package project
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"path"
 	"strings"
@@ -81,7 +82,28 @@ type Track struct {
 	Mute   bool    `json:"mute"`
 	Solo   bool    `json:"solo"`
 	Input  *Input  `json:"input,omitempty"` // what the track records from; nil: nothing
-	Clips  []Clip  `json:"clips"`           // any order; may overlap
+	// Effects process the track (clips and monitored input) in order, before its
+	// gain and pan. Recordings are taken before them (dry).
+	Effects []Effect `json:"effects,omitempty"`
+	Clips   []Clip   `json:"clips"` // any order; may overlap
+}
+
+// Effect is one effect on a track. Type and parameter ids are the engine's
+// (engine.EffectTypes); a missing parameter takes its default. The id shares the
+// project's id space and keeps the effect's identity across edits.
+type Effect struct {
+	ID     int64              `json:"id"`
+	Type   string             `json:"type"`
+	Bypass bool               `json:"bypass,omitempty"`
+	Params map[string]float64 `json:"params,omitempty"`
+}
+
+// Clone deep-copies e.
+func (e Effect) Clone() Effect {
+	if e.Params != nil {
+		e.Params = maps.Clone(e.Params)
+	}
+	return e
 }
 
 // Input kinds.
@@ -184,6 +206,13 @@ func (p *Project) Clone() *Project {
 		if t.Input != nil {
 			in := *t.Input
 			t.Input = &in
+		}
+		if t.Effects != nil {
+			fx := make([]Effect, len(t.Effects))
+			for j, e := range t.Effects {
+				fx[j] = e.Clone()
+			}
+			t.Effects = fx
 		}
 		c.Tracks[i] = t
 	}
@@ -302,6 +331,18 @@ func (p *Project) Validate() error {
 		if t.Input != nil {
 			if err := t.Input.Validate(); err != nil {
 				bad("%s input: %v", tw, err)
+			}
+		}
+		for _, e := range t.Effects {
+			ew := fmt.Sprintf("effect %d", e.ID)
+			useID(e.ID, ew)
+			if strings.TrimSpace(e.Type) == "" {
+				bad("%s has no type", ew)
+			}
+			for k, v := range e.Params {
+				if !finite(v) {
+					bad("%s param %q is %v", ew, k, v)
+				}
 			}
 		}
 		for _, c := range t.Clips {

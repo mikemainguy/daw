@@ -618,12 +618,12 @@ func TestRecordEightTracks(t *testing.T) {
 	}
 	must(t, eng.BuildEdit(d))
 	must(t, eng.SetRecordFolder(""))
-	if err := eng.Record(); !errors.Is(err, ErrBadArg) {
+	if _, err := eng.Record(); !errors.Is(err, ErrBadArg) {
 		t.Fatalf("record with no folder: %v", err)
 	}
 	dir := t.TempDir()
 	must(t, eng.SetRecordFolder(dir))
-	if err := eng.Record(); !errors.Is(err, ErrBadArg) {
+	if _, err := eng.Record(); !errors.Is(err, ErrBadArg) {
 		t.Fatalf("record with nothing armed: %v", err)
 	}
 
@@ -650,7 +650,9 @@ func TestRecordEightTracks(t *testing.T) {
 	must(t, eng.SetPosition(startAt))
 	time.Sleep(200 * time.Millisecond)
 	xr0 := xruns(t)
-	must(t, eng.Record())
+	if start := startPass(t); math.Abs(start-startAt) > 0.01 {
+		t.Errorf("record reports start %.3f, want %.1f", start, startAt)
+	}
 	time.Sleep(time.Duration(dur * float64(time.Second)))
 	must(t, eng.Stop())
 	xr := xruns(t) - xr0
@@ -693,6 +695,14 @@ func TestRecordEightTracks(t *testing.T) {
 	if xr > 0 {
 		t.Errorf("%d xruns while recording", xr)
 	}
+}
+
+// startPass starts a record pass and returns where its takes begin.
+func startPass(t *testing.T) float64 {
+	t.Helper()
+	start, err := eng.Record()
+	must(t, err)
+	return start
 }
 
 // collectTakes polls until the stopped pass hands over its takes.
@@ -779,7 +789,7 @@ func TestSeveralInputDevices(t *testing.T) {
 	must(t, eng.SetPosition(0))
 	time.Sleep(200 * time.Millisecond)
 	xr0 := xruns(t)
-	must(t, eng.Record())
+	startPass(t)
 	time.Sleep(2 * time.Second)
 	must(t, eng.Stop())
 	xr := xruns(t) - xr0
@@ -862,7 +872,7 @@ func TestAggregateChannelMap(t *testing.T) {
 	must(t, eng.SetRecordFolder(t.TempDir()))
 	must(t, eng.SetPosition(0))
 	time.Sleep(200 * time.Millisecond)
-	must(t, eng.Record())
+	startPass(t)
 	time.Sleep(2 * time.Second)
 	must(t, eng.Stop())
 	takes := collectTakes(t)
@@ -939,4 +949,192 @@ func TestNewestClipWins(t *testing.T) {
 	play()
 	check("added clip on top", 0.7, 1.3, false)
 	check("old clip after it", 1.7, 2.8, true)
+}
+
+// trackPeakDB is a track's loudest channel in m (-inf if absent).
+func trackPeakDB(m Meters, id int64) float64 {
+	best := math.Inf(-1)
+	for _, tm := range m.Tracks {
+		if tm.ID == id {
+			for c := 0; c < tm.NumChannels; c++ {
+				best = math.Max(best, float64(tm.PeakDB[c]))
+			}
+		}
+	}
+	return best
+}
+
+// envelope is a file's peak per 10 ms bin (mono or the louder channel).
+func envelope(t *testing.T, path string) []float64 {
+	t.Helper()
+	info, err := eng.AudioFileInfo(path)
+	must(t, err)
+	spb := int(info.SampleRate / 100)
+	data, nch, err := eng.Peaks(path, spb, 10000)
+	must(t, err)
+	var env []float64
+	for b := 0; b*nch*2 < len(data); b++ {
+		v := 0.0
+		for c := 0; c < nch; c++ {
+			i := (b*nch + c) * 2
+			v = math.Max(v, math.Max(math.Abs(float64(data[i])), math.Abs(float64(data[i+1]))))
+		}
+		env = append(env, v)
+	}
+	return env
+}
+
+func TestEffectTypes(t *testing.T) {
+	types, err := eng.EffectTypes()
+	must(t, err)
+	want := []string{"reverb", "delay", "compressor", "eq", "chorus"}
+	var got []string
+	for _, ty := range types {
+		got = append(got, ty.Type)
+		if len(ty.Params) == 0 || ty.Name == "" {
+			t.Errorf("%s: %+v", ty.Type, ty)
+		}
+		for _, p := range ty.Params {
+			if !(p.Min < p.Max && p.Min <= p.Default && p.Default <= p.Max) || p.Name == "" {
+				t.Errorf("%s.%s: %+v", ty.Type, p.ID, p)
+			}
+		}
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("types %v, want %v", got, want)
+	}
+
+	// Every type, with every parameter at both ends, applies (the catalogue's
+	// Tracktion names are right); bad chains are refused.
+	must(t, eng.BuildEdit(EditDesc{TempoBPM: 120, TimeSigNum: 4, TimeSigDen: 4, MasterGainDB: testMasterDB,
+		Tracks: []TrackDesc{{ID: 1}}}))
+	var chain []EffectDesc
+	for i, ty := range types {
+		chain = append(chain, EffectDesc{ID: int64(100 + i), Type: ty.Type, Params: map[string]float64{}})
+	}
+	must(t, eng.SetTrack(TrackDesc{ID: 1, Effects: chain}))
+	for _, end := range []func(EffectParam) float64{func(p EffectParam) float64 { return p.Min }, func(p EffectParam) float64 { return p.Max }} {
+		for i, ty := range types {
+			for _, p := range ty.Params {
+				chain[i].Params[p.ID] = end(p)
+			}
+		}
+		must(t, eng.SetTrack(TrackDesc{ID: 1, Effects: chain}))
+	}
+	slices.Reverse(chain)
+	chain[0].Bypass = true
+	must(t, eng.SetTrack(TrackDesc{ID: 1, Effects: chain}))
+	must(t, eng.SetTrack(TrackDesc{ID: 1, Effects: chain[1:3]}))
+	for _, bad := range [][]EffectDesc{
+		{{ID: 1, Type: "fuzz"}},
+		{{ID: 0, Type: "reverb"}},
+		{{ID: 5, Type: "reverb"}, {ID: 5, Type: "delay"}},
+	} {
+		if err := eng.SetTrack(TrackDesc{ID: 1, Effects: bad}); err == nil {
+			t.Errorf("accepted %+v", bad)
+		}
+	}
+	must(t, eng.SetTrack(TrackDesc{ID: 1}))
+}
+
+// TestEffectsDryTakeWetMonitor: a burst plays into BlackHole (a loopback) and a
+// track records it through a long reverb. The take on disk is dry (no tail,
+// que-g5g9y5t); with monitoring on, the track's own output carries the tail.
+func TestEffectsDryTakeWetMonitor(t *testing.T) {
+	before, err := eng.CurrentDevice()
+	must(t, err)
+	ins, err := eng.Inputs()
+	must(t, err)
+	var loop string
+	for _, a := range ins.Audio {
+		if strings.HasPrefix(a.Device, "BlackHole") && loop == "" {
+			loop = a.Device
+		}
+	}
+	if loop == "" || before.Type != "CoreAudio" {
+		t.Skip("needs BlackHole")
+	}
+	defer func() {
+		must(t, eng.OpenDevice(DeviceSetup{Type: before.Type, Input: before.Input, Output: before.Output, BufferSize: 128}))
+	}()
+	must(t, eng.OpenDevice(DeviceSetup{Type: "CoreAudio", Input: loop, Output: loop, BufferSize: 128}))
+
+	tone := writeTone(t, "burst.wav", 1, 440, 0.5)
+	const burstAt, burstLen = 0.5, 0.1
+	reverb := []EffectDesc{{ID: 50, Type: "reverb", Params: map[string]float64{"room": 100, "damping": 0, "wet": 100, "dry": 0}}}
+	// Master at -30 dB keeps the monitored loop (track 2 → BlackHole → track 2) far below unity gain.
+	must(t, eng.BuildEdit(EditDesc{TempoBPM: 120, TimeSigNum: 4, TimeSigDen: 4, MasterGainDB: testMasterDB,
+		Tracks: []TrackDesc{{ID: 1}, {ID: 2, Effects: reverb}},
+		Clips:  []ClipDesc{{ID: 10, TrackID: 1, Path: tone, StartSec: burstAt, LengthSec: burstLen}}}))
+
+	pass := func(monitor MonitorMode) (take Take, tailDB float64) {
+		must(t, eng.SetTrackInput(2, InputDesc{Kind: InputAudio, Device: loop, NumChannels: 1, Monitor: monitor}))
+		waitInput(t, 2, "ready", 3*time.Second)
+		must(t, eng.SetTrackArmed(2, true))
+		must(t, eng.SetRecordFolder(t.TempDir()))
+		must(t, eng.SetPosition(0))
+		time.Sleep(300 * time.Millisecond)
+		xr0 := xruns(t)
+		startPass(t)
+		// The track's meter over the tail: from 150 ms after the burst ends.
+		time.Sleep(time.Duration((burstAt + burstLen + 0.15) * float64(time.Second)))
+		readMeters(t)
+		time.Sleep(600 * time.Millisecond)
+		tailDB = trackPeakDB(readMeters(t), 2)
+		time.Sleep(200 * time.Millisecond)
+		must(t, eng.Stop())
+		if xr := xruns(t) - xr0; xr > 0 {
+			t.Errorf("monitor %v: %d xruns", monitor, xr)
+		}
+		takes := collectTakes(t)
+		if len(takes) != 1 {
+			t.Fatalf("monitor %v: %d takes", monitor, len(takes))
+		}
+		must(t, eng.SetTrackArmed(2, false))
+		return takes[0], tailDB
+	}
+
+	for _, monitor := range []MonitorMode{MonitorOff, MonitorOn} {
+		take, tailDB := pass(monitor)
+		env := envelope(t, take.Path)
+		// The burst in the take, then the loudest point 150 ms+ after it.
+		peakAt, peak := 0, 0.0
+		for i, v := range env {
+			if v > peak {
+				peakAt, peak = i, v
+			}
+		}
+		burstEnd := peakAt
+		for burstEnd < len(env) && env[burstEnd] > peak/10 {
+			burstEnd++
+		}
+		tail := 0.0
+		for i := burstEnd + 15; i < min(len(env), burstEnd+75); i++ {
+			tail = math.Max(tail, env[i])
+		}
+		t.Logf("monitor %v: take burst peak %.3f at %d0 ms, take tail %.5f; track output over the tail %.1f dB",
+			monitor, peak, peakAt, tail, tailDB)
+		if peak < 0.005 {
+			t.Fatalf("monitor %v: the burst did not reach the take (peak %.4f)", monitor, peak)
+		}
+		// Monitored, the wet track's output loops back through the master into
+		// BlackHole: the take holds that copy of the tail, and nothing more.
+		limit := peak * 1e-3
+		if monitor == MonitorOn {
+			limit += 1.5 * math.Pow(10, (tailDB+testMasterDB)/20)
+		}
+		if tail > limit {
+			t.Errorf("monitor %v: the take has a tail (%.5f > %.5f): not dry", monitor, tail, limit)
+		}
+		switch monitor {
+		case MonitorOff:
+			if tailDB > -100 {
+				t.Errorf("unmonitored track outputs %.1f dB", tailDB)
+			}
+		case MonitorOn:
+			if burstDB := 20 * math.Log10(peak); tailDB < burstDB-40 {
+				t.Errorf("monitored reverb tail %.1f dB, burst %.1f dB: the input does not reach the effects", tailDB, burstDB)
+			}
+		}
+	}
 }

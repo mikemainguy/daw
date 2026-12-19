@@ -12,6 +12,7 @@
 
 #include "engine_c_api.h"
 #include "coreaudio_inputs.h"
+#include "effects.h"
 
 #include <algorithm>
 #include <array>
@@ -970,6 +971,8 @@ struct engine : private juce::Timer, private te::TransportControl::Listener
 
     static void applyTrack (te::AudioTrack& t, const engine_track_desc_t& d)
     {
+        daw::fx::apply (t, daw::fx::parse (d.effects_json));
+
         if (auto* vp = t.getVolumePlugin())
         {
             vp->setVolumeDb (juce::jlimit (-100.0f, 12.0f, d.gain_db));
@@ -1552,10 +1555,13 @@ int engine_set_record_folder (engine_t* e, const char* dir)
     });
 }
 
-int engine_record (engine_t* e)
+int engine_record (engine_t* e, double* startSec)
 {
     return withEdit (e, [&] (te::Edit& ed) -> int
     {
+        if (startSec != nullptr)
+            *startSec = ed.getTransport().getPosition().inSeconds();
+
         if (e->recordPass)
             return ENGINE_OK;
 
@@ -1724,6 +1730,14 @@ static juce::var toVar (const juce::StringArray& a)
     for (auto& s : a)
         out.add (s);
     return out;
+}
+
+int engine_effect_types (engine_t* e, char* out, int32_t out_len)
+{
+    if (out == nullptr || out_len <= 0)
+        return ENGINE_ERR_BAD_ARG;
+
+    return onMessageThread (e, [&]() -> int { return writeJSON (e, daw::fx::describe(), out, out_len); });
 }
 
 int engine_list_devices (engine_t* e, char* out, int32_t out_len)

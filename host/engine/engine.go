@@ -52,6 +52,37 @@ type TrackDesc struct {
 	Pan    float32 // -1..+1
 	Mute   bool
 	Solo   bool
+	// Effects is the track's chain, in order, before its volume/pan. Values and
+	// bypass change without interrupting audio; adding, removing or reordering
+	// rebuilds the track's graph.
+	Effects []EffectDesc
+}
+
+// EffectDesc is one effect on a track. ID is the effect's identity (it keeps its
+// state across changes); Type and Params keys come from EffectTypes. Missing
+// params take their default.
+type EffectDesc struct {
+	ID     int64              `json:"id"`
+	Type   string             `json:"type"`
+	Bypass bool               `json:"bypass,omitempty"`
+	Params map[string]float64 `json:"params,omitempty"`
+}
+
+// EffectType is an effect a track can use, with its parameters.
+type EffectType struct {
+	Type   string        `json:"type"`
+	Name   string        `json:"name"`
+	Params []EffectParam `json:"params"`
+}
+
+// EffectParam is one parameter, in friendly units.
+type EffectParam struct {
+	ID      string  `json:"id"`
+	Name    string  `json:"name"`
+	Min     float64 `json:"min"`
+	Max     float64 `json:"max"`
+	Default float64 `json:"default"`
+	Unit    string  `json:"unit"`
 }
 
 // ClipDesc places [OffsetSec, OffsetSec+LengthSec) of Path at StartSec on a track.
@@ -140,10 +171,26 @@ func cbool(b bool) C.int32_t {
 	return 0
 }
 
+// ctrack converts t; free the effects string with freeTrack when done.
 func ctrack(t TrackDesc) C.engine_track_desc_t {
-	return C.engine_track_desc_t{
+	ct := C.engine_track_desc_t{
 		id: C.int64_t(t.ID), gain_db: C.float(t.GainDB), pan: C.float(t.Pan),
 		mute: cbool(t.Mute), solo: cbool(t.Solo),
+	}
+	if len(t.Effects) > 0 {
+		b, err := json.Marshal(t.Effects)
+		if err != nil {
+			panic(err) // plain data: cannot fail
+		}
+		ct.effects_json = C.CString(string(b))
+	}
+	return ct
+}
+
+func freeTrack(ct *C.engine_track_desc_t) {
+	if ct.effects_json != nil {
+		C.free(unsafe.Pointer(ct.effects_json))
+		ct.effects_json = nil
 	}
 }
 
@@ -168,6 +215,11 @@ func (e *Engine) BuildEdit(d EditDesc) error {
 		for i, t := range d.Tracks {
 			ts[i] = ctrack(t)
 		}
+		defer func() {
+			for i := range ts {
+				freeTrack(&ts[i])
+			}
+		}()
 	}
 	var clips *C.engine_clip_desc_t
 	if n := len(d.Clips); n > 0 {
@@ -198,6 +250,7 @@ func (e *Engine) SetTempo(bpm float64, num, den int) error {
 // AddTrack inserts a track at index among audio tracks (<0 or past the end appends).
 func (e *Engine) AddTrack(t TrackDesc, index int) error {
 	ct := ctrack(t)
+	defer freeTrack(&ct)
 	return e.err(C.engine_track_add(e.h, &ct, C.int32_t(index)))
 }
 
@@ -210,7 +263,15 @@ func (e *Engine) MoveTrack(id int64, index int) error {
 // SetTrack applies gain/pan/mute/solo.
 func (e *Engine) SetTrack(t TrackDesc) error {
 	ct := ctrack(t)
+	defer freeTrack(&ct)
 	return e.err(C.engine_track_set(e.h, &ct))
+}
+
+// EffectTypes lists the effects a track can use.
+func (e *Engine) EffectTypes() ([]EffectType, error) {
+	var out []EffectType
+	err := e.jsonCall(func(buf *C.char, n C.int32_t) C.int { return C.engine_effect_types(e.h, buf, n) }, &out)
+	return out, err
 }
 
 func (e *Engine) AddClip(c ClipDesc) error {
@@ -478,8 +539,10 @@ func (e *Engine) SetRecordFolder(dir string) error {
 
 // Record starts a record pass on every armed track whose input is ready.
 // Stop ends it.
-func (e *Engine) Record() error {
-	return e.err(C.engine_record(e.h))
+func (e *Engine) Record() (startSec float64, err error) {
+	var s C.double
+	err = e.err(C.engine_record(e.h, &s))
+	return float64(s), err
 }
 
 // PollRecording reports each finished take exactly once.

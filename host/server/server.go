@@ -217,6 +217,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/peaks", s.handlePeaks)
 	mux.HandleFunc("POST /api/import", s.handleImport)
 	mux.HandleFunc("GET /api/project", s.handleProject)
+	mux.HandleFunc("GET /api/effects", s.handleEffects)
 	mux.HandleFunc("GET /api/stats", s.handleStats)
 	return mux
 }
@@ -283,6 +284,11 @@ func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleProject(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, s.sess.Snapshot())
+}
+
+// handleEffects lists the effects tracks can use, with their parameters.
+func (s *Server) handleEffects(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, s.sess.EffectTypes())
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

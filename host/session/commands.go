@@ -1,9 +1,12 @@
 package session
 
 import (
+	"daw/engine"
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"daw/project"
@@ -18,26 +21,27 @@ type Command struct {
 	// edits with the same non-empty gesture are one undo step.
 	Gesture string `json:"gesture,omitempty"`
 
-	Path    string         `json:"path,omitempty"`
-	Name    *string        `json:"name,omitempty"`
-	Color   *string        `json:"color,omitempty"`
-	Index   *int           `json:"index,omitempty"`
-	TrackID int64          `json:"trackId,omitempty"`
-	ClipID  int64          `json:"clipId,omitempty"`
-	Source  string         `json:"source,omitempty"`
-	Start   *float64       `json:"start,omitempty"`
-	Offset  *float64       `json:"offset,omitempty"`
-	Length  *float64       `json:"length,omitempty"`
-	GainDB  *float64       `json:"gainDb,omitempty"`
-	Pan     *float64       `json:"pan,omitempty"`
-	Mute    *bool          `json:"mute,omitempty"`
-	Solo    *bool          `json:"solo,omitempty"`
-	BPM     *float64       `json:"bpm,omitempty"`
-	Num     *int           `json:"num,omitempty"`
-	Den     *int           `json:"den,omitempty"`
-	On      bool           `json:"on,omitempty"`
-	Audio   *project.Audio `json:"audio,omitempty"`
-	Input   *project.Input `json:"input,omitempty"`
+	Path    string           `json:"path,omitempty"`
+	Name    *string          `json:"name,omitempty"`
+	Color   *string          `json:"color,omitempty"`
+	Index   *int             `json:"index,omitempty"`
+	TrackID int64            `json:"trackId,omitempty"`
+	ClipID  int64            `json:"clipId,omitempty"`
+	Source  string           `json:"source,omitempty"`
+	Start   *float64         `json:"start,omitempty"`
+	Offset  *float64         `json:"offset,omitempty"`
+	Length  *float64         `json:"length,omitempty"`
+	GainDB  *float64         `json:"gainDb,omitempty"`
+	Pan     *float64         `json:"pan,omitempty"`
+	Mute    *bool            `json:"mute,omitempty"`
+	Solo    *bool            `json:"solo,omitempty"`
+	BPM     *float64         `json:"bpm,omitempty"`
+	Num     *int             `json:"num,omitempty"`
+	Den     *int             `json:"den,omitempty"`
+	On      bool             `json:"on,omitempty"`
+	Audio   *project.Audio   `json:"audio,omitempty"`
+	Input   *project.Input   `json:"input,omitempty"`
+	Effects []project.Effect `json:"effects,omitempty"`
 }
 
 type editFunc func(s *Session, p *project.Project, c Command) (Result, error)
@@ -112,6 +116,31 @@ var edits = map[string]editFunc{
 			in := *c.Input
 			t.Input = &in
 		}
+		return Result{}, nil
+	},
+	// setTrackEffects {trackId, effects}: the track's whole chain, in order. An
+	// effect with id 0 is new and gets an id. During a record pass only values and
+	// bypass may change (adding, removing or reordering rebuilds the graph).
+	"setTrackEffects": func(s *Session, p *project.Project, c Command) (Result, error) {
+		t, _ := p.Track(c.TrackID)
+		if t == nil {
+			return Result{}, errNoTrack(c.TrackID)
+		}
+		var chain []project.Effect
+		for _, e := range c.Effects {
+			e = e.Clone()
+			if err := s.checkEffect(&e); err != nil {
+				return Result{}, err
+			}
+			if e.ID == 0 {
+				e.ID = p.NewID()
+			}
+			chain = append(chain, e)
+		}
+		if s.info.Recording && !sameShape(t.Effects, chain) {
+			return Result{}, fmt.Errorf("adding, removing or reordering effects: %w", ErrRecording)
+		}
+		t.Effects = chain
 		return Result{}, nil
 	},
 	// addClip {trackId, source, start?, offset?, length?, gainDb?, name?}
@@ -271,3 +300,33 @@ func stem(source string) string {
 }
 
 func errNoTrack(id int64) error { return fmt.Errorf("no track %d", id) }
+
+// checkEffect checks an effect against the engine's catalogue and clamps its
+// values to range. An id other than 0 must already be on some track or be new
+// to the project; the project's validation catches reuse.
+func (s *Session) checkEffect(e *project.Effect) error {
+	i := slices.IndexFunc(s.effectTypes, func(t engine.EffectType) bool { return t.Type == e.Type })
+	if i < 0 {
+		return fmt.Errorf("no effect type %q", e.Type)
+	}
+	if e.ID < 0 {
+		return fmt.Errorf("effect id %d", e.ID)
+	}
+	ty := s.effectTypes[i]
+	for k, v := range e.Params {
+		j := slices.IndexFunc(ty.Params, func(p engine.EffectParam) bool { return p.ID == k })
+		if j < 0 {
+			return fmt.Errorf("%s has no parameter %q", ty.Name, k)
+		}
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return fmt.Errorf("%s %s is %v", ty.Name, k, v)
+		}
+		e.Params[k] = max(ty.Params[j].Min, min(ty.Params[j].Max, v))
+	}
+	return nil
+}
+
+// sameShape: the same effects (ids and types) in the same order.
+func sameShape(a, b []project.Effect) bool {
+	return slices.EqualFunc(a, b, func(x, y project.Effect) bool { return x.ID == y.ID && x.Type == y.Type })
+}

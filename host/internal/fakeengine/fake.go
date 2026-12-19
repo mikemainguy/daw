@@ -79,6 +79,9 @@ func (f *Engine) BuildEdit(d engine.EditDesc) error {
 	f.Tempo = [3]float64{d.TempoBPM, float64(d.TimeSigNum), float64(d.TimeSigDen)}
 	f.Master = d.MasterGainDB
 	for _, t := range d.Tracks {
+		if err := checkEffects(t.Effects); err != nil {
+			return err
+		}
 		f.Order = append(f.Order, t.ID)
 		f.Tracks[t.ID] = t
 	}
@@ -108,6 +111,9 @@ func (f *Engine) AddTrack(t engine.TrackDesc, index int) error {
 	}
 	if _, ok := f.Tracks[t.ID]; ok {
 		return engine.ErrBadArg
+	}
+	if err := checkEffects(t.Effects); err != nil {
+		return err
 	}
 	if index < 0 || index > len(f.Order) {
 		index = len(f.Order)
@@ -161,7 +167,37 @@ func (f *Engine) SetTrack(t engine.TrackDesc) error {
 	if _, ok := f.Tracks[t.ID]; !ok {
 		return engine.ErrBadArg
 	}
+	if err := checkEffects(t.Effects); err != nil {
+		return err
+	}
 	f.Tracks[t.ID] = t
+	return nil
+}
+
+// EffectTypes is a small catalogue shaped like the engine's.
+var EffectTypes = []engine.EffectType{
+	{Type: "reverb", Name: "Reverb", Params: []engine.EffectParam{
+		{ID: "room", Name: "Room size", Min: 0, Max: 100, Default: 30, Unit: "%"},
+		{ID: "wet", Name: "Wet", Min: 0, Max: 100, Default: 33, Unit: "%"},
+	}},
+	{Type: "delay", Name: "Delay", Params: []engine.EffectParam{
+		{ID: "time", Name: "Time", Min: 1, Max: 2000, Default: 300, Unit: "ms"},
+		{ID: "mix", Name: "Mix", Min: 0, Max: 100, Default: 30, Unit: "%"},
+	}},
+}
+
+func (f *Engine) EffectTypes() ([]engine.EffectType, error) {
+	return slices.Clone(EffectTypes), nil
+}
+
+func checkEffects(fx []engine.EffectDesc) error {
+	seen := map[int64]bool{}
+	for _, e := range fx {
+		if e.ID <= 0 || seen[e.ID] || !slices.ContainsFunc(EffectTypes, func(t engine.EffectType) bool { return t.Type == e.Type }) {
+			return engine.ErrBadArg
+		}
+		seen[e.ID] = true
+	}
 	return nil
 }
 func (f *Engine) AddClip(c engine.ClipDesc) error {
@@ -265,24 +301,43 @@ func (f *Engine) SetRecordFolder(dir string) error {
 	return f.call("SetRecordFolder")
 }
 
-func (f *Engine) Record() error {
+func (f *Engine) Record() (float64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err := f.call("Record"); err != nil {
-		return err
+		return 0, err
 	}
 	if f.recording {
-		return nil
+		return f.recordStart, nil
 	}
 	armed := false
 	for id, in := range f.Inputs {
 		armed = armed || f.Armed[id] && in.Kind == engine.InputAudio
 	}
 	if f.recordFolder == "" || !armed {
-		return engine.ErrBadArg
+		return 0, engine.ErrBadArg
 	}
 	f.recording, f.Playing, f.Looping, f.recordStart = true, true, false, f.Pos
-	return nil
+	return f.recordStart, nil
+}
+
+// Crash simulates the process dying mid-pass: the armed tracks' take files are
+// on disk (in the fake's format), nothing is reported, and the engine forgets
+// the pass. Pair it with a new Session on the same bundle.
+func (f *Engine) Crash() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.recording {
+		return
+	}
+	f.recording, f.Playing = false, false
+	for _, id := range f.Order {
+		if in, ok := f.Inputs[id]; !ok || !f.Armed[id] || in.Kind != engine.InputAudio {
+			continue
+		}
+		f.takeSeq++
+		_ = WriteAudio(filepath.Join(f.recordFolder, fmt.Sprintf("take-%d-t%d.wav", f.takeSeq, id)), f.RecordMs)
+	}
 }
 
 func (f *Engine) PollRecording() (engine.RecordState, error) {

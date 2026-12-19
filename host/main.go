@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"syscall"
@@ -48,6 +49,7 @@ func main() {
 
 	poller := meters.NewPoller(eng, 16*time.Millisecond)
 	var srv *server.Server
+	var sessRef *session.Session // for the shutdown flush; set once ready
 
 	ln, err := net.Listen("tcp", *addr)
 	if err != nil {
@@ -84,6 +86,7 @@ func main() {
 			stop()
 			return
 		}
+		sessRef = sess
 		srv = server.New(eng, sess, poller, peaks.NewService(eng))
 		httpSrv.Handler = srv.Handler()
 		srv.SetAudio(devices)
@@ -99,6 +102,18 @@ func main() {
 		})
 		sess.SetAudioHook(func(a *project.Audio) { _ = devices.SetProject(a) })
 		sess.SetInputsHook(func(devs []string) { _ = devices.SetTrackInputs(devs) })
+		// Crash safety: remember the open bundle; with no project named, reopen the
+		// last one if it holds unsaved changes or a cut-off recording.
+		sess.SetStatePath(filepath.Join(filepath.Dir(*settingsPath), "session.json"))
+		if *projectDir == "" && *file == "" {
+			if ok, err := sess.RecoverLast(); err != nil {
+				log.Printf("recovery: %v", err)
+			} else if ok {
+				log.Printf("recovery: reopened %s", sess.Snapshot().Info.Path)
+			}
+		} else {
+			defer sess.RememberOpen() // after the named project or import below
+		}
 		if *projectDir != "" {
 			if _, err := sess.Apply(session.Command{Type: "openProject", Path: *projectDir}); err != nil {
 				log.Printf("open %s: %v", *projectDir, err)
@@ -143,6 +158,12 @@ func main() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		_ = httpSrv.Shutdown(shutdownCtx)
+		if sessRef != nil {
+			// Unsaved work survives quitting (Ctrl-C) too: the next start recovers it.
+			if err := sessRef.FlushAutosave(); err != nil {
+				log.Printf("autosave: %v", err)
+			}
+		}
 		_ = eng.Stop()
 		engine.Quit()
 	}()

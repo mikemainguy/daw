@@ -117,7 +117,8 @@ func clipsByID(p *project.Project) map[int64]clipAt {
 }
 
 func sameMix(a, b *project.Track) bool {
-	return a.GainDB == b.GainDB && a.Pan == b.Pan && a.Mute == b.Mute && a.Solo == b.Solo
+	return a.GainDB == b.GainDB && a.Pan == b.Pan && a.Mute == b.Mute && a.Solo == b.Solo &&
+		reflect.DeepEqual(a.Effects, b.Effects)
 }
 
 func (s *Session) applyDiff(a, b *project.Project) error {

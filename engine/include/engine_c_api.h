@@ -46,14 +46,29 @@ typedef struct {
     int64_t num_frames;
 } engine_audio_info_t;
 
-/* Mixer state of one audio track. */
+/* Mixer state of one audio track.
+
+   effects_json is the track's effects chain, in order, before its volume/pan:
+     [{"id":5,"type":"reverb","bypass":false,"params":{"room":40,"wet":30}}, ..]
+   NULL or "" means none. Types and parameters are those engine_effect_types lists;
+   a missing parameter takes its default and values are clamped to range. Effects
+   keep their state by id, so changing values or bypass never interrupts audio;
+   adding, removing, reordering or changing an effect's type rebuilds the track's
+   graph (the host refuses that during a record pass). Live input reaches the
+   effects when monitored; recordings are taken before them (dry). */
 typedef struct {
     int64_t id;
     float   gain_db;
     float   pan;          /* -1 (left) .. +1 (right) */
     int32_t mute;
     int32_t solo;
+    const char* effects_json;
 } engine_track_desc_t;
+
+/* engine_effect_types writes the effects a track can use:
+     [{"type":"reverb","name":"Reverb","params":[{"id":"room","name":"Room size",
+       "min":0,"max":100,"default":30,"unit":"%"}, ..]}, ..]  */
+int engine_effect_types(engine_t*, char* out, int32_t out_len);
 
 /* An audio clip: [offset_sec, offset_sec + length_sec) of the source file, placed at start_sec.
    Where clips on a track overlap, only the one with the highest (layer, id) is heard;
@@ -154,7 +169,7 @@ int engine_set_master_gain_db(engine_t*, float db);
 int engine_track_add(engine_t*, const engine_track_desc_t*, int32_t index);
 int engine_track_remove(engine_t*, int64_t track_id);
 int engine_track_move(engine_t*, int64_t track_id, int32_t index);
-int engine_track_set(engine_t*, const engine_track_desc_t*);   /* gain/pan/mute/solo */
+int engine_track_set(engine_t*, const engine_track_desc_t*);   /* gain/pan/mute/solo/effects */
 
 int engine_clip_add(engine_t*, const engine_clip_desc_t*);
 int engine_clip_set(engine_t*, const engine_clip_desc_t*);     /* move (incl. to another track), trim, gain */
@@ -221,7 +236,7 @@ int engine_input_status(engine_t*, char* out, int32_t out_len);
    take as a clip: Go adds it to the model, and so to the Edit, like any clip.
    "recording" stays true until every take of the pass has been reported. */
 int engine_set_record_folder(engine_t*, const char* dir);
-int engine_record(engine_t*);
+int engine_record(engine_t*, double* start_sec);   /* start_sec (may be NULL): where takes begin */
 int engine_record_poll(engine_t*, char* out, int32_t out_len);
 
 /* Transport (any thread, marshalled). */
