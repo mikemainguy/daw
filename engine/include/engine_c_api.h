@@ -25,6 +25,8 @@ extern "C" {
 #endif
 
 #define ENGINE_MAX_METER_CHANNELS 8
+#define ENGINE_MAX_TRACK_METERS 256        /* tracks beyond this play unmetered */
+#define ENGINE_MAX_TRACK_METER_CHANNELS 2
 #define ENGINE_ERR_LEN 256
 
 enum engine_status {
@@ -89,6 +91,13 @@ typedef struct {
     int32_t input_latency_samples;
 } engine_meters_t;
 
+/* Post-fader peak of one track since the last poll. */
+typedef struct {
+    int64_t track_id;
+    int32_t num_channels;
+    float   peak_db[ENGINE_MAX_TRACK_METER_CHANNELS];
+} engine_track_meter_t;
+
 /* Lifecycle (main thread). */
 engine_t*   engine_create(void);
 void        engine_destroy(engine_t*);
@@ -125,9 +134,11 @@ int engine_set_looping(engine_t*, int32_t looping);
 int engine_set_loop_range(engine_t*, double start_sec, double end_sec);
 
 /* Polling (any non-audio thread; never blocks on the message thread).
- * Master peaks come from a lock-free tap: the audio thread only does atomic
- * max-updates, this call atomically takes-and-clears (pri-0f6tvp1). */
-int engine_get_meters(engine_t*, engine_meters_t* out);
+ * Master and track peaks come from lock-free taps: the audio thread only does
+ * atomic max-updates, this call atomically takes-and-clears (pri-0f6tvp1).
+ * Fills up to max_tracks track meters (unordered; match by track_id). */
+int engine_get_meters(engine_t*, engine_meters_t* out,
+                      engine_track_meter_t* tracks, int32_t max_tracks, int32_t* num_tracks);
 
 /* Audio files (any non-audio thread). */
 int engine_audio_file_info(engine_t*, const char* path, engine_audio_info_t* out);

@@ -11,6 +11,7 @@ package engine
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -341,5 +342,91 @@ func must(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+// trackLevels collects the loudest peak per track over a window.
+func trackLevels(t *testing.T, settle, window time.Duration) map[int64]float32 {
+	t.Helper()
+	time.Sleep(settle)
+	readMeters(t)
+	out := map[int64]float32{}
+	for end := time.Now().Add(window); time.Now().Before(end); {
+		time.Sleep(20 * time.Millisecond)
+		m := readMeters(t)
+		for _, tm := range m.Tracks {
+			p := float32(-100)
+			for ch := 0; ch < tm.NumChannels; ch++ {
+				p = max(p, tm.PeakDB[ch])
+			}
+			if old, ok := out[tm.ID]; !ok || p > old {
+				out[tm.ID] = p
+			}
+		}
+	}
+	return out
+}
+
+// Acceptance (iss-54713s2): 16 tracks metered, each post-fader, lock-free.
+func TestSixteenTrackMeters(t *testing.T) {
+	d := EditDesc{TempoBPM: 120, TimeSigNum: 4, TimeSigDen: 4, MasterGainDB: testMasterDB}
+	// Track i plays a tone at amplitude 0.5 / 2^(i/2): about 3 dB quieter per track.
+	want := map[int64]float64{}
+	for i := int64(1); i <= 16; i++ {
+		amp := 0.5 / math.Pow(2, float64(i-1)/2)
+		want[i] = 20 * math.Log10(amp)
+		d.Tracks = append(d.Tracks, TrackDesc{ID: i})
+		d.Clips = append(d.Clips, ClipDesc{ID: 100 + i, TrackID: i,
+			Path: writeTone(t, fmt.Sprintf("t%d.wav", i), 2, 110*float64(i), amp), LengthSec: 2})
+	}
+	must(t, eng.BuildEdit(d))
+	must(t, eng.SetLoopRange(0, 2))
+	must(t, eng.SetLooping(true))
+	must(t, eng.Play())
+	defer eng.Stop()
+
+	got := trackLevels(t, 600*time.Millisecond, 400*time.Millisecond)
+	x0 := xruns(t)
+	if len(got) != 16 {
+		t.Fatalf("metered %d tracks, want 16: %v", len(got), got)
+	}
+	// Centred, at 0 dB gain, each meter reads the tone's own peak (the default pan law is 0 dB at centre).
+	for id, w := range want {
+		if g := float64(got[id]); math.Abs(g-w) > 0.5 {
+			t.Errorf("track %d meter %.1f dB, want %.1f dB", id, g, w)
+		}
+	}
+
+	// Post-fader: -12 dB on track 1 shows on its meter only.
+	must(t, eng.SetTrack(TrackDesc{ID: 1, GainDB: -12}))
+	// Mute track 2.
+	must(t, eng.SetTrack(TrackDesc{ID: 2, Mute: true}))
+	after := trackLevels(t, 300*time.Millisecond, 300*time.Millisecond)
+	if diff := got[1] - after[1]; math.Abs(float64(diff)-12) > 1.5 {
+		t.Errorf("track 1 after -12 dB fader: %.1f → %.1f dB", got[1], after[1])
+	}
+	if after[2] > -90 {
+		t.Errorf("muted track 2 meter %.1f dB, want silence", after[2])
+	}
+	if math.Abs(float64(after[3]-got[3])) > 1 {
+		t.Errorf("untouched track 3 changed: %.1f → %.1f dB", got[3], after[3])
+	}
+
+	// Removed tracks leave the meter list; added ones join it.
+	must(t, eng.RemoveTrack(16))
+	must(t, eng.AddTrack(TrackDesc{ID: 40}, 0))
+	after = trackLevels(t, 300*time.Millisecond, 200*time.Millisecond)
+	if _, ok := after[16]; ok {
+		t.Error("removed track 16 is still metered")
+	}
+	if p, ok := after[40]; !ok || p > -90 {
+		t.Errorf("added empty track 40: metered=%v level=%.1f, want metered and silent", ok, p)
+	}
+	if len(after) != 16 {
+		t.Errorf("metered %d tracks, want 16", len(after))
+	}
+
+	if x := xruns(t); x != x0 {
+		t.Fatalf("xruns: %d → %d", x0, x)
 	}
 }

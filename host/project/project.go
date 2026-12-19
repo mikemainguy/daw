@@ -215,7 +215,7 @@ func (p *Project) Validate() error {
 			if !inRange(c.GainDB, MinGainDB, MaxClipGDB) {
 				bad("%s gain %v dB out of range", cw, c.GainDB)
 			}
-			if err := checkSource(c.Source); err != nil {
+			if err := CheckSource(c.Source); err != nil {
 				bad("%s: %v", cw, err)
 			}
 		}
@@ -227,8 +227,8 @@ func (p *Project) Validate() error {
 	return nil
 }
 
-// checkSource requires a clean, relative, slash-separated path inside audio/.
-func checkSource(s string) error {
+// CheckSource requires a clean, relative, slash-separated path inside audio/.
+func CheckSource(s string) error {
 	if s == "" {
 		return errors.New("empty source")
 	}

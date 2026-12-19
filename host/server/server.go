@@ -1,15 +1,27 @@
-// Package server serves the embedded SPA, the /ws command+meter socket and the
-// peaks endpoint. The SPA is a thin client (pri-8y5txcq): all state lives here
-// and in the engine; clients get a full snapshot on connect and on every change.
+// Package server serves the embedded SPA, the /ws socket and the HTTP API.
+//
+// The SPA is a thin client (pri-8y5txcq). On /ws it receives, in order:
+//
+//	{"type":"status", ...}   device and server-level state
+//	{"type":"project", ...}  a full snapshot (session.Snapshot), on connect and on new/open
+//	{"type":"patch", ...}    entity-level changes (session.Patch), one per applied edit
+//	{"type":"result", ...}   the outcome of a command that carried a reqId, or failed
+//	binary frames            meters (meters package, frame v2)
+//
+// and sends commands: session commands (see session.Command), transport
+// (play, stop, seek), "sync" to ask for a fresh snapshot, and "latency" reports.
 package server
 
 import (
 	"context"
 	"embed"
 	"encoding/json"
+	"errors"
+	"io"
 	"io/fs"
 	"log"
 	"net/http"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -18,105 +30,89 @@ import (
 
 	"github.com/coder/websocket"
 
-	"daw/engine"
 	"daw/meters"
 	"daw/peaks"
+	"daw/session"
 )
 
 //go:embed all:dist
 var distFS embed.FS
 
-// ClipInfo describes the loaded file to the spike UI (shape kept from the spike;
-// replaced by the project snapshot in the edit-protocol work).
-type ClipInfo struct {
-	ClipID int `json:"clipId"`
-	engine.AudioInfo
+// Transport is what the server drives directly, outside the project model.
+type Transport interface {
+	Play() error
+	Stop() error
+	SetPosition(sec float64) error
 }
 
-// State is the authoritative session snapshot sent to every client.
-type State struct {
-	Device  string    `json:"device"`
-	Clip    *ClipInfo `json:"clip,omitempty"`
-	Path    string    `json:"path,omitempty"`
-	GainDB  float32   `json:"gainDb"`
-	Looping bool      `json:"looping"`
-	Error   string    `json:"error,omitempty"`
+// Status is server-level state shown by every client.
+type Status struct {
+	Type   string `json:"type"` // "status"
+	Device string `json:"device"`
 }
+
+// MaxImportBytes bounds an uploaded audio file.
+const MaxImportBytes = 2 << 30
 
 type Server struct {
-	eng    *engine.Engine
-	poller *meters.Poller
-	peaks  *peaks.Service
+	transport Transport
+	sess      *session.Session
+	poller    *meters.Poller
+	peaks     *peaks.Service
 
-	mu         sync.Mutex
-	state      State
-	clients    map[chan []byte]struct{}
-	nextClipID int
+	mu      sync.Mutex
+	status  Status
+	clients map[*client]struct{}
 
 	latMu      sync.Mutex
 	meterLatMs []float64 // recent client-reported frame→paint latencies
 }
 
-func New(eng *engine.Engine, p *meters.Poller, pk *peaks.Service) *Server {
-	s := &Server{eng: eng, poller: p, peaks: pk, clients: map[chan []byte]struct{}{}}
-	s.state.Looping = true
+type client struct {
+	out  chan []byte // JSON messages
+	kick func()      // closes the connection (client too slow)
+}
+
+func New(t Transport, sess *session.Session, p *meters.Poller, pk *peaks.Service) *Server {
+	s := &Server{transport: t, sess: sess, poller: p, peaks: pk, clients: map[*client]struct{}{}}
+	s.status.Type = "status"
+	sess.SetListener(s.publish)
 	return s
 }
 
 func (s *Server) SetDevice(name string) {
 	s.mu.Lock()
-	s.state.Device = name
+	s.status.Device = name
 	s.mu.Unlock()
-	s.broadcastState()
+	s.publish(s.statusMsg())
 }
 
-// Load replaces the session with a one-track edit playing path on a loop, and
-// publishes the new state.
-func (s *Server) Load(path string) error {
-	err := s.load(path)
-	if err != nil {
-		s.mu.Lock()
-		s.state.Error = err.Error()
-		s.mu.Unlock()
-	}
-	s.broadcastState()
-	return err
+func (s *Server) statusMsg() *Status {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := s.status
+	return &st
 }
 
-func (s *Server) load(path string) error {
-	if abs, err := filepath.Abs(path); err == nil {
-		path = abs
-	}
-	info, err := s.eng.AudioFileInfo(path)
+// publish sends a message to every client. It is called with the session lock
+// held, so it never blocks: a client whose queue is full is disconnected and
+// will resync with a snapshot when it reconnects.
+func (s *Server) publish(msg any) {
+	b, err := json.Marshal(msg)
 	if err != nil {
-		return err
+		log.Printf("publish: %v", err)
+		return
 	}
 	s.mu.Lock()
-	gain := s.state.GainDB
-	s.mu.Unlock()
-	err = s.eng.BuildEdit(engine.EditDesc{
-		TempoBPM: 120, TimeSigNum: 4, TimeSigDen: 4, MasterGainDB: gain,
-		Tracks: []engine.TrackDesc{{ID: 1}},
-		Clips:  []engine.ClipDesc{{ID: 1, TrackID: 1, Path: path, LengthSec: info.LengthSec}},
-	})
-	if err != nil {
-		return err
+	defer s.mu.Unlock()
+	for c := range s.clients {
+		select {
+		case c.out <- b:
+		default:
+			delete(s.clients, c)
+			c.kick()
+		}
 	}
-	if err := s.eng.SetLoopRange(0, info.LengthSec); err != nil {
-		return err
-	}
-	if err := s.eng.SetLooping(true); err != nil {
-		return err
-	}
-
-	s.mu.Lock()
-	s.nextClipID++
-	clip := &ClipInfo{ClipID: s.nextClipID, AudioInfo: info}
-	s.peaks.Register(clip.ClipID, path, info)
-	s.state.Clip, s.state.Path, s.state.Error = clip, path, ""
-	s.state.Looping = true
-	s.mu.Unlock()
-	return nil
 }
 
 func (s *Server) Handler() http.Handler {
@@ -124,19 +120,22 @@ func (s *Server) Handler() http.Handler {
 	dist, _ := fs.Sub(distFS, "dist")
 	mux.Handle("GET /", http.FileServerFS(dist))
 	mux.HandleFunc("GET /ws", s.handleWS)
-	mux.HandleFunc("GET /audio/{clipId}/peaks", s.handlePeaks)
+	mux.HandleFunc("GET /api/peaks", s.handlePeaks)
+	mux.HandleFunc("POST /api/import", s.handleImport)
+	mux.HandleFunc("GET /api/project", s.handleProject)
 	mux.HandleFunc("GET /api/stats", s.handleStats)
 	return mux
 }
 
+// GET /api/peaks?source=audio/x.wav&spp=256
 func (s *Server) handlePeaks(w http.ResponseWriter, r *http.Request) {
-	id, err := strconv.Atoi(r.PathValue("clipId"))
+	path, err := s.sess.SourcePath(r.URL.Query().Get("source"))
 	if err != nil {
-		http.Error(w, "bad clip id", http.StatusBadRequest)
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	spp, _ := strconv.Atoi(r.URL.Query().Get("spp"))
-	b, err := s.peaks.Encode(id, max(spp, peaks.BaseSamplesPerBin))
+	b, err := s.peaks.Encode(path, max(spp, peaks.BaseSamplesPerBin))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return
@@ -146,7 +145,58 @@ func (s *Server) handlePeaks(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(b)
 }
 
-// Stats is the measurement surface for the spike's goals.
+// POST /api/import?name=take.wav[&trackId=N][&start=sec], body = the file.
+// Imports into the open project like the importAudio command; replies with its result.
+func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	name := filepath.Base(q.Get("name"))
+	if name == "." || name == "/" || name == "" {
+		http.Error(w, "name required", http.StatusBadRequest)
+		return
+	}
+	dir, err := os.MkdirTemp("", "daw-upload-*")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	defer os.RemoveAll(dir)
+	tmp := filepath.Join(dir, name)
+	f, err := os.Create(tmp)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	_, err = io.Copy(f, http.MaxBytesReader(w, r.Body, MaxImportBytes))
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	cmd := session.Command{Type: "importAudio", Path: tmp}
+	cmd.TrackID, _ = strconv.ParseInt(q.Get("trackId"), 10, 64)
+	if v, err := strconv.ParseFloat(q.Get("start"), 64); err == nil {
+		cmd.Start = &v
+	}
+	res, err := s.sess.Apply(cmd)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+		return
+	}
+	writeJSON(w, res)
+}
+
+func (s *Server) handleProject(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, s.sess.Snapshot())
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+// Stats is the measurement surface for the project's goals.
 type Stats struct {
 	DeviceSampleRate   float64 `json:"deviceSampleRate"`
 	DeviceBufferSize   int     `json:"deviceBufferSize"`
@@ -189,77 +239,76 @@ func (s *Server) Stats() Stats {
 }
 
 func (s *Server) handleStats(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(s.Stats())
+	writeJSON(w, s.Stats())
 }
 
-func (s *Server) snapshot() []byte {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	b, _ := json.Marshal(map[string]any{"type": "state", "state": s.state})
-	return b
+// inbound is a client message: a session command plus server-only fields.
+type inbound struct {
+	session.Command
+	Sec     float64   `json:"sec"`
+	Samples []float64 `json:"samples"` // latency report: frame serverTime → paint, ms
+	DB      *float64  `json:"db"`      // legacy master gain (spike UI)
 }
 
-func (s *Server) broadcastState() {
-	msg := s.snapshot()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for ch := range s.clients {
-		select {
-		case ch <- msg:
-		default:
-		}
-	}
-}
-
-type command struct {
-	Type string  `json:"type"`
-	Path string  `json:"path"`
-	Sec  float64 `json:"sec"`
-	DB   float32 `json:"db"`
-	On   bool    `json:"on"`
-	// latency report from the client: frame serverTime → paint, in ms
-	Samples []float64 `json:"samples"`
+type result struct {
+	Type  string `json:"type"` // "result"
+	ReqID string `json:"reqId,omitempty"`
+	OK    bool   `json:"ok"`
+	Error string `json:"error,omitempty"`
+	session.Result
 }
 
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	// Localhost only for now; remote/tablet control needs its own security decision.
-	c, err := websocket.Accept(w, r, nil)
+	conn, err := websocket.Accept(w, r, nil)
 	if err != nil {
 		return
 	}
-	defer c.CloseNow()
+	defer conn.CloseNow()
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 
-	stateCh := make(chan []byte, 8)
+	c := &client{out: make(chan []byte, 256), kick: cancel}
+	// Register before taking the snapshot: a patch published in between is then
+	// queued after an older-or-equal snapshot, which the client detects by
+	// version and resolves by asking for "sync".
 	s.mu.Lock()
-	s.clients[stateCh] = struct{}{}
+	s.clients[c] = struct{}{}
 	s.mu.Unlock()
-	defer func() { s.mu.Lock(); delete(s.clients, stateCh); s.mu.Unlock() }()
-	stateCh <- s.snapshot()
+	defer func() { s.mu.Lock(); delete(s.clients, c); s.mu.Unlock() }()
+
+	first, _ := json.Marshal(s.statusMsg())
+	snap, _ := json.Marshal(s.sess.Snapshot())
+	direct := make(chan []byte, 16) // replies to this client only
+	direct <- first
+	direct <- snap
 
 	frames, unsub := s.poller.Subscribe()
 	defer unsub()
 
-	// Writer: the only goroutine that writes to the socket.
+	// Writer: the only goroutine that writes to the socket. Direct replies go
+	// first so the initial snapshot precedes any queued patch.
 	go func() {
 		defer cancel()
 		for {
 			var (
-				typ  websocket.MessageType
+				typ  = websocket.MessageText
 				data []byte
 			)
 			select {
-			case <-ctx.Done():
-				return
-			case data = <-stateCh:
-				typ = websocket.MessageText
-			case data = <-frames:
-				typ = websocket.MessageBinary
+			case data = <-direct:
+			default:
+				select {
+				case <-ctx.Done():
+					return
+				case data = <-direct:
+				case data = <-c.out:
+				case data = <-frames:
+					typ = websocket.MessageBinary
+				}
 			}
 			wctx, wcancel := context.WithTimeout(ctx, time.Second)
-			err := c.Write(wctx, typ, data)
+			err := conn.Write(wctx, typ, data)
 			wcancel()
 			if err != nil {
 				return
@@ -268,56 +317,61 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	for {
-		_, data, err := c.Read(ctx)
+		_, data, err := conn.Read(ctx)
 		if err != nil {
 			return
 		}
-		var cmd command
-		if json.Unmarshal(data, &cmd) != nil {
+		var in inbound
+		if err := json.Unmarshal(data, &in); err != nil {
 			continue
 		}
-		s.exec(cmd)
+		res, err := s.exec(in)
+		var replies [][]byte
+		if in.ReqID != "" || err != nil {
+			reply := result{Type: "result", ReqID: in.ReqID, OK: err == nil, Result: res}
+			if err != nil {
+				reply.Error = err.Error()
+			}
+			b, _ := json.Marshal(reply)
+			replies = append(replies, b)
+		}
+		if in.Type == "sync" {
+			snap, _ := json.Marshal(s.sess.Snapshot())
+			replies = append(replies, snap)
+		}
+		for _, b := range replies {
+			select {
+			case direct <- b:
+			case <-ctx.Done():
+				return
+			}
+		}
 	}
 }
 
-func (s *Server) exec(cmd command) {
-	var err error
-	switch cmd.Type {
-	case "load":
-		go func() { _ = s.Load(cmd.Path) }() // can take a moment; don't block the socket
-		return
+func (s *Server) exec(in inbound) (session.Result, error) {
+	switch in.Type {
 	case "play":
-		err = s.eng.Play()
+		return session.Result{}, s.transport.Play()
 	case "stop":
-		err = s.eng.Stop()
+		return session.Result{}, s.transport.Stop()
 	case "seek":
-		err = s.eng.SetPosition(cmd.Sec)
-	case "gain":
-		if err = s.eng.SetMasterGainDB(cmd.DB); err == nil {
-			s.mu.Lock()
-			s.state.GainDB = cmd.DB
-			s.mu.Unlock()
-			s.broadcastState()
-		}
-	case "loop":
-		if err = s.eng.SetLooping(cmd.On); err == nil {
-			s.mu.Lock()
-			s.state.Looping = cmd.On
-			s.mu.Unlock()
-			s.broadcastState()
-		}
+		return session.Result{}, s.transport.SetPosition(in.Sec)
+	case "sync":
+		return session.Result{}, nil // the snapshot follows the result
 	case "latency":
 		s.latMu.Lock()
-		s.meterLatMs = append(s.meterLatMs, cmd.Samples...)
+		s.meterLatMs = append(s.meterLatMs, in.Samples...)
 		if n := len(s.meterLatMs); n > 5000 {
 			s.meterLatMs = s.meterLatMs[n-5000:]
 		}
 		s.latMu.Unlock()
-		return
-	default:
-		return
+		return session.Result{}, nil
+	case "gain": // spike UI's master gain
+		if in.DB == nil {
+			return session.Result{}, errors.New("gain: no db")
+		}
+		in.Command = session.Command{Type: "setMaster", GainDB: in.DB}
 	}
-	if err != nil && err != engine.ErrNoEdit {
-		log.Printf("command %s: %v", cmd.Type, err)
-	}
+	return s.sess.Apply(in.Command)
 }

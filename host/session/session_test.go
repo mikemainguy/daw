@@ -1,0 +1,379 @@
+package session
+
+import (
+	"errors"
+	"math/rand/v2"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"testing"
+
+	"daw/engine"
+	"daw/internal/fakeengine"
+	"daw/project"
+)
+
+// writeAudio makes a fake audio file of the given length.
+func writeAudio(t *testing.T, name string, ms uint32) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), name)
+	if err := fakeengine.WriteAudio(p, ms); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// checkEngine asserts the fake engine holds exactly the session's model.
+func checkEngine(t *testing.T, s *Session, f *fakeengine.Engine) {
+	t.Helper()
+	want := editDesc(s.model, s.info.Path)
+	var gotTracks []engine.TrackDesc
+	for _, id := range f.Order {
+		gotTracks = append(gotTracks, f.Tracks[id])
+	}
+	if !reflect.DeepEqual(gotTracks, want.Tracks) {
+		t.Fatalf("engine tracks\n got  %+v\n want %+v", gotTracks, want.Tracks)
+	}
+	if len(f.Clips) != len(want.Clips) {
+		t.Fatalf("engine has %d clips, model %d", len(f.Clips), len(want.Clips))
+	}
+	for _, c := range want.Clips {
+		if f.Clips[c.ID] != c {
+			t.Fatalf("engine clip %d = %+v, want %+v", c.ID, f.Clips[c.ID], c)
+		}
+	}
+	if f.Tempo != [3]float64{want.TempoBPM, float64(want.TimeSigNum), float64(want.TimeSigDen)} || f.Master != want.MasterGainDB {
+		t.Fatalf("engine tempo/master %v %v", f.Tempo, f.Master)
+	}
+}
+
+// client mirrors what the web client does with snapshots and patches.
+type client struct {
+	version uint64
+	info    Info
+	p       *project.Project
+	resyncs int
+}
+
+func (c *client) receive(s *Session, msg any) {
+	switch m := msg.(type) {
+	case *Snapshot:
+		c.version, c.info, c.p = m.Version, m.Info, m.Project.Clone()
+	case *Patch:
+		if m.Prev != c.version {
+			c.resyncs++
+			c.receive(s, s.snapshotLocked())
+			return
+		}
+		applyPatch(c.p, m)
+		if m.Info != nil {
+			c.info = *m.Info
+		}
+		c.version = m.Version
+	}
+}
+
+// applyPatch is the client algorithm (web/src/protocol.ts applyPatch does the same).
+func applyPatch(p *project.Project, m *Patch) {
+	if m.Set != nil {
+		p.Name, p.TempoBPM, p.TimeSig, p.Master, p.NextID = m.Set.Name, m.Set.TempoBPM, m.Set.TimeSig, m.Set.Master, m.Set.NextID
+	}
+	for _, id := range m.Removed {
+		p.Tracks = slices.DeleteFunc(p.Tracks, func(t project.Track) bool { return t.ID == id })
+	}
+	for _, t := range m.Tracks {
+		t.Clips = slices.Clone(t.Clips)
+		if _, i := p.Track(t.ID); i >= 0 {
+			p.Tracks[i] = t
+		} else {
+			p.Tracks = append(p.Tracks, t)
+		}
+	}
+	if m.Order != nil {
+		byID := map[int64]project.Track{}
+		for _, t := range p.Tracks {
+			byID[t.ID] = t
+		}
+		p.Tracks = p.Tracks[:0]
+		for _, id := range m.Order {
+			p.Tracks = append(p.Tracks, byID[id])
+		}
+	}
+}
+
+func newSession(t *testing.T) (*Session, *fakeengine.Engine, *client) {
+	t.Helper()
+	f := fakeengine.New()
+	s, err := New(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(s.info.Path) })
+	c := &client{}
+	s.SetListener(func(msg any) { c.receive(s, msg) })
+	c.receive(s, s.Snapshot())
+	return s, f, c
+}
+
+func apply(t *testing.T, s *Session, c Command) Result {
+	t.Helper()
+	r, err := s.Apply(c)
+	if err != nil {
+		t.Fatalf("%s: %v", c.Type, err)
+	}
+	return r
+}
+
+func ptr[T any](v T) *T { return &v }
+
+// checkAll asserts engine == model == what the client built from patches.
+func checkAll(t *testing.T, s *Session, f *fakeengine.Engine, c *client) {
+	t.Helper()
+	checkEngine(t, s, f)
+	if !reflect.DeepEqual(c.p, s.model) {
+		t.Fatalf("client model differs\n got  %+v\n want %+v", c.p, s.model)
+	}
+	if c.version != s.version || c.info != s.info {
+		t.Fatalf("client version/info %d %+v, want %d %+v", c.version, c.info, s.version, s.info)
+	}
+}
+
+func TestEditSequence(t *testing.T) {
+	s, f, c := newSession(t)
+	if !s.info.Untitled || s.model.Name != "Untitled" {
+		t.Fatalf("new session: %+v", s.info)
+	}
+	kick := writeAudio(t, "kick.wav", 2000)
+	bass := writeAudio(t, "bass.wav", 4500)
+
+	r := apply(t, s, Command{Type: "importAudio", Path: kick})
+	if r.TrackID == 0 || r.ClipID == 0 {
+		t.Fatalf("import result %+v", r)
+	}
+	checkAll(t, s, f, c)
+	if tr := s.model.Tracks[0]; tr.Name != "kick" || tr.Clips[0].Source != "audio/kick.wav" || tr.Clips[0].Length != 2 {
+		t.Fatalf("imported track %+v", tr)
+	}
+	if f.Loop != [2]float64{0, 2} {
+		t.Fatalf("loop range %v, want whole project", f.Loop)
+	}
+
+	bassClip := apply(t, s, Command{Type: "importAudio", Path: bass, Start: ptr(1.5)}).ClipID
+	drums := r.TrackID
+	t3 := apply(t, s, Command{Type: "addTrack", Name: ptr("Keys"), Index: ptr(0)}).TrackID
+	checkAll(t, s, f, c)
+	if ids := trackIDs(s.model); ids[0] != t3 {
+		t.Fatalf("addTrack index 0: order %v", ids)
+	}
+
+	steps := []Command{
+		{Type: "setTrack", TrackID: drums, GainDB: ptr(-6.0), Pan: ptr(-0.5), Mute: ptr(true)},
+		{Type: "setTrack", TrackID: drums, Name: ptr("Drums"), Color: ptr("#f80")}, // UI-only: no engine call
+		{Type: "moveTrack", TrackID: t3, Index: ptr(2)},
+		{Type: "setClip", ClipID: bassClip, Start: ptr(3.0), Offset: ptr(0.5), Length: ptr(2.0)},
+		{Type: "setClip", ClipID: bassClip, TrackID: t3},                          // to another track
+		{Type: "addClip", TrackID: t3, Source: "audio/kick.wav", Start: ptr(8.0)}, // reuse a source
+		{Type: "setTempo", BPM: ptr(90.0), Num: ptr(3)},
+		{Type: "setMaster", GainDB: ptr(-2.0)},
+		{Type: "renameProject", Name: ptr("Song")},
+		{Type: "removeClip", ClipID: bassClip},
+		{Type: "removeTrack", TrackID: drums},
+	}
+	for _, cmd := range steps {
+		f.Calls = nil
+		if _, err := s.Apply(cmd); err != nil {
+			t.Fatalf("%s: %v", cmd.Type, err)
+		}
+		checkAll(t, s, f, c)
+		if cmd.Type == "setTrack" && cmd.Name != nil && len(f.Calls) != 0 {
+			t.Fatalf("name/colour change called the engine: %v", f.Calls)
+		}
+	}
+	if c.resyncs != 0 {
+		t.Fatalf("client needed %d resyncs", c.resyncs)
+	}
+	if !s.info.Dirty {
+		t.Fatal("edits should mark the session dirty")
+	}
+}
+
+func TestRejectedEditsChangeNothing(t *testing.T) {
+	s, f, c := newSession(t)
+	tr := apply(t, s, Command{Type: "addTrack"}).TrackID
+	before, v := s.model.Clone(), s.version
+	for name, cmd := range map[string]Command{
+		"unknown track":    {Type: "setTrack", TrackID: 999, GainDB: ptr(1.0)},
+		"invalid pan":      {Type: "setTrack", TrackID: tr, Pan: ptr(3.0)},
+		"bad tempo":        {Type: "setTempo", BPM: ptr(1000.0)},
+		"source escapes":   {Type: "addClip", TrackID: tr, Source: "audio/../../etc/passwd"},
+		"source missing":   {Type: "addClip", TrackID: tr, Source: "audio/nope.wav"},
+		"unknown clip":     {Type: "removeClip", ClipID: 5},
+		"import missing":   {Type: "importAudio", Path: "/nonexistent.wav"},
+		"move without idx": {Type: "moveTrack", TrackID: tr},
+		"unknown command":  {Type: "frobnicate"},
+		"save untitled":    {Type: "saveProject"},
+	} {
+		if _, err := s.Apply(cmd); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	if !reflect.DeepEqual(s.model, before) || s.version != v {
+		t.Fatal("a rejected edit changed the model or version")
+	}
+	checkAll(t, s, f, c)
+
+	// The engine refusing a step: model unchanged, engine rebuilt to match it.
+	f.FailOn = "SetTrack"
+	if _, err := s.Apply(Command{Type: "setTrack", TrackID: tr, GainDB: ptr(-3.0)}); !errors.Is(err, fakeengine.ErrRefused) {
+		t.Fatalf("engine failure: got %v", err)
+	}
+	f.FailOn = ""
+	if !reflect.DeepEqual(s.model, before) {
+		t.Fatal("model changed although the engine refused")
+	}
+	checkAll(t, s, f, c)
+}
+
+// Random edit sequences: engine, model and patched client always agree.
+func TestRandomEdits(t *testing.T) {
+	s, f, c := newSession(t)
+	src := writeAudio(t, "loop.wav", 3000)
+	apply(t, s, Command{Type: "importAudio", Path: src})
+	rng := rand.New(rand.NewPCG(1, 2))
+	pick := func(ids []int64) int64 {
+		if len(ids) == 0 {
+			return 0
+		}
+		return ids[rng.IntN(len(ids))]
+	}
+	clipIDs := func() (ids []int64) {
+		for id := range clipsByID(s.model) {
+			ids = append(ids, id)
+		}
+		slices.Sort(ids)
+		return
+	}
+	accepted := 0
+	for i := 0; i < 2000; i++ {
+		tracks := trackIDs(s.model)
+		var cmd Command
+		switch rng.IntN(9) {
+		case 0:
+			cmd = Command{Type: "addTrack", Index: ptr(rng.IntN(len(tracks) + 2))}
+		case 1:
+			cmd = Command{Type: "removeTrack", TrackID: pick(tracks)}
+		case 2:
+			cmd = Command{Type: "moveTrack", TrackID: pick(tracks), Index: ptr(rng.IntN(len(tracks) + 1))}
+		case 3:
+			cmd = Command{Type: "setTrack", TrackID: pick(tracks), GainDB: ptr(float64(rng.IntN(20) - 15)),
+				Mute: ptr(rng.IntN(2) == 0), Solo: ptr(rng.IntN(3) == 0), Pan: ptr(rng.Float64()*2 - 1)}
+		case 4:
+			cmd = Command{Type: "addClip", TrackID: pick(tracks), Source: "audio/loop.wav", Start: ptr(rng.Float64() * 10)}
+		case 5:
+			cmd = Command{Type: "setClip", ClipID: pick(clipIDs()), TrackID: pick(tracks), Start: ptr(rng.Float64() * 10),
+				Offset: ptr(rng.Float64()), Length: ptr(0.1 + rng.Float64())}
+		case 6:
+			cmd = Command{Type: "removeClip", ClipID: pick(clipIDs())}
+		case 7:
+			cmd = Command{Type: "setTempo", BPM: ptr(60 + float64(rng.IntN(100)))}
+		case 8:
+			cmd = Command{Type: "setMaster", GainDB: ptr(float64(-rng.IntN(20)))}
+		}
+		if _, err := s.Apply(cmd); err == nil {
+			accepted++
+		}
+		checkAll(t, s, f, c)
+	}
+	if accepted < 1000 {
+		t.Fatalf("only %d of 2000 random edits accepted; the generator is too weak", accepted)
+	}
+	if c.resyncs != 0 {
+		t.Fatalf("%d resyncs", c.resyncs)
+	}
+}
+
+func TestSaveOpenNew(t *testing.T) {
+	s, f, c := newSession(t)
+	untitled := s.info.Path
+	apply(t, s, Command{Type: "importAudio", Path: writeAudio(t, "vox.wav", 1000)})
+	apply(t, s, Command{Type: "setTempo", BPM: ptr(100.0)})
+
+	dest := filepath.Join(t.TempDir(), "Song") // extension added
+	apply(t, s, Command{Type: "saveProjectAs", Path: dest})
+	if s.info.Path != dest+project.BundleExt || s.info.Untitled || s.info.Dirty {
+		t.Fatalf("after save-as: %+v", s.info)
+	}
+	if _, err := os.Stat(filepath.Join(s.info.Path, "audio", "vox.wav")); err != nil {
+		t.Fatal("save-as did not copy the audio")
+	}
+	checkAll(t, s, f, c)
+
+	saved := s.model.Clone()
+	apply(t, s, Command{Type: "setTempo", BPM: ptr(140.0)})
+	apply(t, s, Command{Type: "saveProject"})
+	saved.TempoBPM = 140
+
+	apply(t, s, Command{Type: "newProject", Name: ptr("Other")})
+	if s.model.Name != "Other" || len(s.model.Tracks) != 0 || !s.info.Untitled {
+		t.Fatalf("new project: %+v %+v", s.model, s.info)
+	}
+	checkAll(t, s, f, c)
+
+	apply(t, s, Command{Type: "openProject", Path: dest + project.BundleExt})
+	if !reflect.DeepEqual(s.model, saved) || s.info.Dirty || s.info.Untitled {
+		t.Fatalf("reopened project differs:\n got  %+v\n want %+v", s.model, saved)
+	}
+	checkAll(t, s, f, c)
+
+	// The abandoned untitled bundle was cleaned up when save-as moved away from it.
+	if _, err := os.Stat(untitled); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("untitled bundle still exists: %v", err)
+	}
+
+	// Save-as refuses to overwrite a non-empty directory.
+	occupied := filepath.Join(t.TempDir(), "Taken"+project.BundleExt)
+	if err := os.MkdirAll(occupied, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(occupied, "keep.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Apply(Command{Type: "saveProjectAs", Path: occupied}); err == nil {
+		t.Fatal("save-as over an existing bundle was accepted")
+	}
+	// Opening garbage fails and keeps the current project.
+	if _, err := s.Apply(Command{Type: "openProject", Path: t.TempDir()}); err == nil {
+		t.Fatal("opened a directory without project.json")
+	}
+	if !reflect.DeepEqual(s.model, saved) {
+		t.Fatal("failed open changed the project")
+	}
+}
+
+func TestSourcePath(t *testing.T) {
+	s, _, _ := newSession(t)
+	if p, err := s.SourcePath("audio/x.wav"); err != nil || p != filepath.Join(s.info.Path, "audio", "x.wav") {
+		t.Fatalf("SourcePath = %q, %v", p, err)
+	}
+	for _, bad := range []string{"../x.wav", "/etc/passwd", "audio/../../x", "x.wav"} {
+		if _, err := s.SourcePath(bad); err == nil {
+			t.Errorf("SourcePath(%q) accepted", bad)
+		}
+	}
+}
+
+func TestDiffIsMinimal(t *testing.T) {
+	a := project.New("x")
+	a.Tracks = []project.Track{{ID: 1, Clips: []project.Clip{}}, {ID: 2, Clips: []project.Clip{}}}
+	a.NextID = 3
+	b := a.Clone()
+	b.Tracks[1].GainDB = -3
+	p := Diff(a, b)
+	if p.Set != nil || p.Order != nil || len(p.Removed) != 0 || len(p.Tracks) != 1 || p.Tracks[0].ID != 2 {
+		t.Fatalf("one fader move should patch one track: %+v", p)
+	}
+	if !Diff(a, a.Clone()).Empty() {
+		t.Fatal("no change should be an empty patch")
+	}
+}

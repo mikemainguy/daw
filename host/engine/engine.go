@@ -21,7 +21,11 @@ import (
 	"unsafe"
 )
 
-const MaxMeterChannels = C.ENGINE_MAX_METER_CHANNELS
+const (
+	MaxMeterChannels      = C.ENGINE_MAX_METER_CHANNELS
+	MaxTrackMeters        = C.ENGINE_MAX_TRACK_METERS
+	MaxTrackMeterChannels = C.ENGINE_MAX_TRACK_METER_CHANNELS
+)
 
 var (
 	ErrNoEdit = errors.New("engine: nothing loaded")
@@ -80,6 +84,16 @@ type Meters struct {
 	DeviceBufferSize int
 	OutputLatency    int // samples
 	InputLatency     int // samples
+	// Tracks holds one post-fader meter per metered track, in no particular order.
+	Tracks []TrackMeter
+
+	cbuf []C.engine_track_meter_t // reused across reads; no allocation per poll
+}
+
+type TrackMeter struct {
+	ID          int64
+	NumChannels int
+	PeakDB      [MaxTrackMeterChannels]float32
 }
 
 // New initialises JUCE and the engine. Must be called on the OS main thread,
@@ -263,8 +277,14 @@ func (e *Engine) DeviceName() (string, error) {
 // state was being swapped and the caller should try again next tick.
 // Device fields are filled even when ErrNoEdit/ErrBusy is returned.
 func (e *Engine) ReadMeters(m *Meters) error {
+	if m.cbuf == nil {
+		m.cbuf = make([]C.engine_track_meter_t, MaxTrackMeters)
+		m.Tracks = make([]TrackMeter, 0, MaxTrackMeters)
+	}
 	var c C.engine_meters_t
-	rc := C.engine_get_meters(e.h, &c)
+	var n C.int32_t
+	rc := C.engine_get_meters(e.h, &c, &m.cbuf[0], C.int32_t(len(m.cbuf)), &n)
+	m.Tracks = m.Tracks[:0]
 	m.DeviceSampleRate = float64(c.device_sample_rate)
 	m.DeviceBufferSize = int(c.device_buffer_size)
 	m.OutputLatency = int(c.output_latency_samples)
@@ -279,6 +299,13 @@ func (e *Engine) ReadMeters(m *Meters) error {
 	m.NumChannels = int(c.num_channels)
 	for i := 0; i < m.NumChannels; i++ {
 		m.PeakDB[i] = float32(c.peak_db[i])
+	}
+	for _, ct := range m.cbuf[:n] {
+		tm := TrackMeter{ID: int64(ct.track_id), NumChannels: int(ct.num_channels)}
+		for ch := 0; ch < tm.NumChannels; ch++ {
+			tm.PeakDB[ch] = float32(ct.peak_db[ch])
+		}
+		m.Tracks = append(m.Tracks, tm)
 	}
 	return nil
 }

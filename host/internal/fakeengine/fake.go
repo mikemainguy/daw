@@ -1,0 +1,258 @@
+// Package fakeengine is an in-memory stand-in for the engine bridge, for tests of
+// everything above the engine (session, server) without an audio device.
+package fakeengine
+
+import (
+	"encoding/binary"
+	"errors"
+	"os"
+	"slices"
+	"sync"
+
+	"daw/engine"
+)
+
+// Engine mirrors the real shim's semantics (IDs chosen by the caller, index
+// among audio tracks, removing a track removes its clips) so tests can check
+// that the engine always ends up holding exactly the model.
+type Engine struct {
+	Order  []int64
+	Tracks map[int64]engine.TrackDesc
+	Clips  map[int64]engine.ClipDesc
+	Tempo  [3]float64
+	Master float32
+	Loop   [2]float64
+	Calls  []string
+	FailOn string // method name that returns an error
+
+	mu      sync.Mutex // guards everything: the poller reads while edits write
+	Playing bool
+	Pos     float64
+}
+
+// New returns an empty fake engine.
+func New() *Engine {
+	return &Engine{Tracks: map[int64]engine.TrackDesc{}, Clips: map[int64]engine.ClipDesc{}}
+}
+
+// ErrRefused is what a method named in FailOn returns.
+var ErrRefused = errors.New("fake engine refused")
+
+// call records a call; the caller holds f.mu.
+func (f *Engine) call(name string) error {
+	f.Calls = append(f.Calls, name)
+	if f.FailOn == name {
+		return ErrRefused
+	}
+	return nil
+}
+
+func (f *Engine) BuildEdit(d engine.EditDesc) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.call("BuildEdit"); err != nil {
+		return err
+	}
+	f.Order, f.Tracks, f.Clips = nil, map[int64]engine.TrackDesc{}, map[int64]engine.ClipDesc{}
+	f.Tempo = [3]float64{d.TempoBPM, float64(d.TimeSigNum), float64(d.TimeSigDen)}
+	f.Master = d.MasterGainDB
+	for _, t := range d.Tracks {
+		f.Order = append(f.Order, t.ID)
+		f.Tracks[t.ID] = t
+	}
+	for _, c := range d.Clips {
+		if _, ok := f.Tracks[c.TrackID]; !ok {
+			return engine.ErrBadArg
+		}
+		f.Clips[c.ID] = c
+	}
+	return nil
+}
+func (f *Engine) SetTempo(bpm float64, num, den int) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.Tempo = [3]float64{bpm, float64(num), float64(den)}
+	return f.call("SetTempo")
+}
+func (f *Engine) SetMasterGainDB(db float32) error {
+	f.Master = db
+	return f.call("SetMasterGainDB")
+}
+func (f *Engine) AddTrack(t engine.TrackDesc, index int) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.call("AddTrack"); err != nil {
+		return err
+	}
+	if _, ok := f.Tracks[t.ID]; ok {
+		return engine.ErrBadArg
+	}
+	if index < 0 || index > len(f.Order) {
+		index = len(f.Order)
+	}
+	f.Order = slices.Insert(f.Order, index, t.ID)
+	f.Tracks[t.ID] = t
+	return nil
+}
+func (f *Engine) RemoveTrack(id int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.call("RemoveTrack"); err != nil {
+		return err
+	}
+	if _, ok := f.Tracks[id]; !ok {
+		return engine.ErrBadArg
+	}
+	delete(f.Tracks, id)
+	f.Order = slices.DeleteFunc(f.Order, func(x int64) bool { return x == id })
+	for cid, c := range f.Clips {
+		if c.TrackID == id {
+			delete(f.Clips, cid)
+		}
+	}
+	return nil
+}
+func (f *Engine) MoveTrack(id int64, index int) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.call("MoveTrack"); err != nil {
+		return err
+	}
+	if _, ok := f.Tracks[id]; !ok {
+		return engine.ErrBadArg
+	}
+	f.Order = slices.DeleteFunc(f.Order, func(x int64) bool { return x == id })
+	if index < 0 || index > len(f.Order) {
+		index = len(f.Order)
+	}
+	f.Order = slices.Insert(f.Order, index, id)
+	return nil
+}
+func (f *Engine) SetTrack(t engine.TrackDesc) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.call("SetTrack"); err != nil {
+		return err
+	}
+	if _, ok := f.Tracks[t.ID]; !ok {
+		return engine.ErrBadArg
+	}
+	f.Tracks[t.ID] = t
+	return nil
+}
+func (f *Engine) AddClip(c engine.ClipDesc) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.call("AddClip"); err != nil {
+		return err
+	}
+	if _, ok := f.Tracks[c.TrackID]; !ok {
+		return engine.ErrBadArg
+	}
+	if _, ok := f.Clips[c.ID]; ok {
+		return engine.ErrBadArg
+	}
+	f.Clips[c.ID] = c
+	return nil
+}
+func (f *Engine) SetClip(c engine.ClipDesc) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.call("SetClip"); err != nil {
+		return err
+	}
+	old, ok := f.Clips[c.ID]
+	if _, tok := f.Tracks[c.TrackID]; !ok || !tok {
+		return engine.ErrBadArg
+	}
+	c.Path = old.Path // SetClip ignores the path
+	f.Clips[c.ID] = c
+	return nil
+}
+func (f *Engine) RemoveClip(id int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.call("RemoveClip"); err != nil {
+		return err
+	}
+	if _, ok := f.Clips[id]; !ok {
+		return engine.ErrBadArg
+	}
+	delete(f.Clips, id)
+	return nil
+}
+func (f *Engine) SetLoopRange(a, b float64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.Loop = [2]float64{a, b}
+	return nil
+}
+func (f *Engine) SetLooping(bool) error { return nil }
+func (f *Engine) AudioFileInfo(path string) (engine.AudioInfo, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return engine.AudioInfo{}, err
+	}
+	// Fake "audio" files hold their length in ms as 4 bytes; see WriteAudio.
+	if len(b) < 4 {
+		return engine.AudioInfo{}, errors.New("not audio")
+	}
+	ms := binary.LittleEndian.Uint32(b)
+	return engine.AudioInfo{LengthSec: float64(ms) / 1000, SampleRate: 48000, NumChannels: 2}, nil
+}
+
+// Transport and polling, for the server.
+func (f *Engine) Play() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.Playing = true
+	return f.call("Play")
+}
+func (f *Engine) Stop() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.Playing = false
+	return f.call("Stop")
+}
+func (f *Engine) SetPosition(sec float64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.Pos = sec
+	return f.call("SetPosition")
+}
+func (f *Engine) ReadMeters(m *engine.Meters) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	m.PositionSec, m.Playing, m.DeviceSampleRate, m.DeviceBufferSize = f.Pos, f.Playing, 48000, 128
+	m.Tracks = m.Tracks[:0]
+	for _, id := range f.Order {
+		m.Tracks = append(m.Tracks, engine.TrackMeter{ID: id, NumChannels: 2, PeakDB: [2]float32{-20, -20}})
+	}
+	return nil
+}
+
+// Peaks returns a flat 2-channel waveform of the file's length.
+func (f *Engine) Peaks(path string, spp, maxBins int) ([]float32, int, error) {
+	info, err := f.AudioFileInfo(path)
+	if err != nil {
+		return nil, 0, err
+	}
+	n := min(maxBins, int(info.LengthSec*info.SampleRate)/spp+1)
+	out := make([]float32, n*4)
+	for i := range out {
+		out[i] = float32(1 - 2*(i%2))
+	}
+	return out, 2, nil
+}
+
+// WriteAudio makes a fake audio file of the given length, readable by AudioFileInfo.
+func WriteAudio(path string, ms uint32) error {
+	return os.WriteFile(path, binary.LittleEndian.AppendUint32(nil, ms), 0o644)
+}
+
+// State returns a consistent copy of what tests usually inspect.
+func (f *Engine) State() (order []int64, playing bool, pos float64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.Order), f.Playing, f.Pos
+}

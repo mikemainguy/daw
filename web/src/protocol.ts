@@ -1,30 +1,129 @@
-// Wire formats. Keep in sync with host/meters/poller.go and host/peaks/peaks.go.
+// Wire formats. Keep in sync with host/session (snapshot, patch, commands),
+// host/server (status, result), host/meters/poller.go and host/peaks/peaks.go.
 
-export type ClipInfo = {
-  clipId: number;
-  lengthSec: number;
-  sampleRate: number;
-  numChannels: number;
-  numFrames: number;
-};
-
-export type SessionState = {
-  device: string;
-  clip?: ClipInfo;
-  path?: string;
+export type Clip = {
+  id: number;
+  name: string;
+  /** bundle-relative, e.g. "audio/take.wav" */
+  source: string;
+  start: number;
+  offset: number;
+  length: number;
   gainDb: number;
-  looping: boolean;
-  error?: string;
 };
+
+export type Track = {
+  id: number;
+  name: string;
+  color?: string;
+  gainDb: number;
+  pan: number;
+  mute: boolean;
+  solo: boolean;
+  clips: Clip[];
+};
+
+export type Project = {
+  schemaVersion: number;
+  name: string;
+  tempoBpm: number;
+  timeSig: { num: number; den: number };
+  master: { gainDb: number };
+  tracks: Track[];
+  nextId: number;
+};
+
+export type Info = { path: string; untitled: boolean; dirty: boolean; looping: boolean };
+
+export type Snapshot = { type: "project"; version: number; info: Info; project: Project };
+
+export type Patch = {
+  type: "patch";
+  prev: number;
+  version: number;
+  info?: Info;
+  set?: Omit<Project, "schemaVersion" | "tracks">;
+  tracks?: Track[];
+  removed?: number[];
+  order?: number[];
+};
+
+export type Status = { type: "status"; device: string };
+
+export type Result = {
+  type: "result";
+  reqId?: string;
+  ok: boolean;
+  error?: string;
+  trackId?: number;
+  clipId?: number;
+};
+
+/** Applies a patch, returning a new project (the old one is not modified), so
+ *  React sees changed identities. Pure entity replacement: no domain logic. */
+export function applyPatch(p: Project, m: Patch): Project {
+  let tracks = p.tracks;
+  if (m.removed?.length) {
+    const gone = new Set(m.removed);
+    tracks = tracks.filter((t) => !gone.has(t.id));
+  }
+  if (m.tracks?.length) {
+    tracks = tracks.slice();
+    for (const t of m.tracks) {
+      const i = tracks.findIndex((x) => x.id === t.id);
+      if (i >= 0) tracks[i] = t;
+      else tracks.push(t);
+    }
+  }
+  if (m.order) {
+    const byId = new Map(tracks.map((t) => [t.id, t]));
+    tracks = m.order.map((id) => byId.get(id)!).filter(Boolean);
+  }
+  return { ...p, ...(m.set ?? {}), tracks };
+}
 
 export type Command =
-  | { type: "load"; path: string }
+  // project
+  | { type: "newProject"; name?: string }
+  | { type: "openProject"; path: string }
+  | { type: "saveProject" }
+  | { type: "saveProjectAs"; path: string }
+  | { type: "renameProject"; name: string }
+  | { type: "importAudio"; path: string; trackId?: number; start?: number }
+  // tracks
+  | { type: "addTrack"; name?: string; color?: string; index?: number }
+  | { type: "removeTrack"; trackId: number }
+  | { type: "moveTrack"; trackId: number; index: number }
+  | {
+      type: "setTrack";
+      trackId: number;
+      name?: string;
+      color?: string;
+      gainDb?: number;
+      pan?: number;
+      mute?: boolean;
+      solo?: boolean;
+    }
+  // clips
+  | { type: "addClip"; trackId: number; source: string; start?: number; offset?: number; length?: number; gainDb?: number; name?: string }
+  | { type: "setClip"; clipId: number; trackId?: number; start?: number; offset?: number; length?: number; gainDb?: number; name?: string }
+  | { type: "removeClip"; clipId: number }
+  // global
+  | { type: "setTempo"; bpm?: number; num?: number; den?: number }
+  | { type: "setMaster"; gainDb: number }
+  | { type: "loop"; on: boolean }
+  // transport & housekeeping (not part of the model)
   | { type: "play" }
   | { type: "stop" }
   | { type: "seek"; sec: number }
-  | { type: "gain"; db: number }
-  | { type: "loop"; on: boolean }
+  | { type: "sync" }
   | { type: "latency"; samples: number[] };
+
+export type TrackMeter = {
+  trackId: number;
+  /** post-fader peak dB per channel since the previous frame; -100 is silence */
+  peakDb: Float32Array;
+};
 
 export type MeterFrame = {
   playing: boolean;
@@ -34,11 +133,15 @@ export type MeterFrame = {
   serverTimeMs: number;
   xruns: number;
   cpu: number;
+  /** master, post-fader */
   peakDb: Float32Array;
+  /** in no particular order; match by trackId */
+  tracks: TrackMeter[];
 };
 
-const METER_VERSION = 1;
+const METER_VERSION = 2;
 const METER_HEADER = 32;
+const TRACK_RECORD = 20;
 
 export function decodeMeterFrame(buf: ArrayBuffer): MeterFrame | null {
   const v = new DataView(buf);
@@ -47,6 +150,17 @@ export function decodeMeterFrame(buf: ArrayBuffer): MeterFrame | null {
   const n = v.getUint8(2);
   const peakDb = new Float32Array(n);
   for (let i = 0; i < n; i++) peakDb[i] = v.getFloat32(METER_HEADER + 4 * i, true);
+  const tracksAt = METER_HEADER + 4 * n;
+  const nt = buf.byteLength >= tracksAt + 4 ? v.getUint16(tracksAt, true) : 0;
+  if (buf.byteLength < tracksAt + 4 + TRACK_RECORD * nt) return null;
+  const tracks: TrackMeter[] = [];
+  for (let i = 0; i < nt; i++) {
+    const r = tracksAt + 4 + TRACK_RECORD * i;
+    const nch = Math.min(2, v.getUint8(r + 8));
+    const pk = new Float32Array(nch);
+    for (let ch = 0; ch < nch; ch++) pk[ch] = v.getFloat32(r + 12 + 4 * ch, true);
+    tracks.push({ trackId: v.getFloat64(r, true), peakDb: pk });
+  }
   return {
     playing: (flags & 1) !== 0,
     hasEdit: (flags & 2) !== 0,
@@ -56,6 +170,7 @@ export function decodeMeterFrame(buf: ArrayBuffer): MeterFrame | null {
     xruns: v.getUint32(24, true),
     cpu: v.getFloat32(28, true),
     peakDb,
+    tracks,
   };
 }
 
@@ -68,9 +183,11 @@ export type Peaks = {
   data: Float32Array;
 };
 
-export async function fetchPeaks(clipId: number, samplesPerBin: number): Promise<Peaks> {
-  const res = await fetch(`/audio/${clipId}/peaks?spp=${Math.max(1, Math.floor(samplesPerBin))}`);
-  if (!res.ok) throw new Error(`peaks: ${res.status}`);
+/** Waveform mipmap of a project source, at the closest level not coarser than samplesPerBin. */
+export async function fetchPeaks(source: string, samplesPerBin: number): Promise<Peaks> {
+  const q = new URLSearchParams({ source, spp: String(Math.max(1, Math.floor(samplesPerBin))) });
+  const res = await fetch(`/api/peaks?${q}`);
+  if (!res.ok) throw new Error(`peaks: ${res.status} ${await res.text()}`);
   const buf = await res.arrayBuffer();
   const v = new DataView(buf);
   const numBins = v.getUint32(4, true);

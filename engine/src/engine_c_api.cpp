@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <map>
+#include <vector>
 #include <mutex>
 #include <string>
 
@@ -35,6 +36,13 @@ struct MeterSlot
 {
     std::array<std::atomic<float>, ENGINE_MAX_METER_CHANNELS> peak {};   // linear magnitude
     std::atomic<int> numChannels { 0 };
+
+    void clear() noexcept
+    {
+        for (auto& p : peak)
+            p.store (0.0f, std::memory_order_relaxed);
+        numChannels.store (0, std::memory_order_relaxed);
+    }
 
     // Poller side: returns peak dB since the last call and resets it.
     float takeDb (int ch) noexcept
@@ -179,6 +187,7 @@ struct engine : private juce::Timer
         stopTimer();
         {
             std::lock_guard lock (editMutex);
+            detachAllTrackMeters();
             masterTap = nullptr;
             meteredContext = nullptr;
             edit.reset();
@@ -223,22 +232,66 @@ struct engine : private juce::Timer
         }
     }
 
-    // Appends a MeterTap to a plugin list and attaches it to a slot.
-    static juce::ReferenceCountedObjectPtr<MeterTapPlugin> addTap (te::PluginList& list, MeterSlot& s)
+    using TapPtr = juce::ReferenceCountedObjectPtr<MeterTapPlugin>;
+
+    // Appends a MeterTap to a plugin list (last, so it is post-fader) and attaches
+    // it to a slot, if given.
+    static TapPtr addTap (te::PluginList& list, MeterSlot* s)
     {
         auto p = list.insertPlugin (MeterTapPlugin::create(), -1);
-        juce::ReferenceCountedObjectPtr<MeterTapPlugin> tap (dynamic_cast<MeterTapPlugin*> (p.get()));
+        TapPtr tap (dynamic_cast<MeterTapPlugin*> (p.get()));
 
         if (tap == nullptr)
             throw std::runtime_error ("could not create meter tap plugin");
 
-        tap->slot.store (&s, std::memory_order_release);
+        tap->slot.store (s, std::memory_order_release);
         return tap;
     }
 
+    // ---- per-track meter slots ------------------------------------------------
+    // A fixed pool, so the audio thread's slot pointers never move. Assignment
+    // happens under editMutex because the poller reads the id table under it.
+    // Taps are held by pointer only while their track exists: detach before a
+    // track (or the whole Edit) is deleted.
+    void attachTrackMeter (int64_t id, TapPtr tap)   // caller holds editMutex
+    {
+        for (int i = 0; i < ENGINE_MAX_TRACK_METERS; ++i)
+        {
+            if (! trackSlotUsed[(size_t) i])
+            {
+                auto& slot = trackSlots[(size_t) i];
+                slot.clear();
+                trackSlotUsed[(size_t) i] = true;
+                trackSlotIds[(size_t) i] = id;
+                tap->slot.store (&slot, std::memory_order_release);
+                trackTaps[id] = { i, tap };
+                return;
+            }
+        }
+        // Pool full: the track plays, it just has no meter.
+    }
+
+    void detachTrackMeter (int64_t id)   // caller holds editMutex
+    {
+        auto it = trackTaps.find (id);
+
+        if (it == trackTaps.end())
+            return;
+
+        it->second.second->slot.store (nullptr, std::memory_order_release);
+        trackSlotUsed[(size_t) it->second.first] = false;
+        trackTaps.erase (it);
+    }
+
+    void detachAllTrackMeters()   // caller holds editMutex
+    {
+        while (! trackTaps.empty())
+            detachTrackMeter (trackTaps.begin()->first);
+    }
+
     void installEdit (std::unique_ptr<te::Edit> newEdit, std::map<int64_t, te::EditItemID> newTracks,
-                      std::map<int64_t, te::EditItemID> newClips,
-                      juce::ReferenceCountedObjectPtr<MeterTapPlugin> newTap)
+                      std::map<int64_t, te::EditItemID> newClips, TapPtr newMasterTap,
+                      std::vector<std::pair<int64_t, TapPtr>> newTrackTaps)
     {
         std::lock_guard lock (editMutex);
 
@@ -247,14 +300,17 @@ struct engine : private juce::Timer
 
         wantPlaying = false;
         meteredContext = nullptr;
+        detachAllTrackMeters();
         masterTap = nullptr;
         edit = std::move (newEdit);
         trackIds = std::move (newTracks);
         clipIds = std::move (newClips);
-        masterTap = std::move (newTap);
+        masterTap = std::move (newMasterTap);
+        masterSlot.clear();
+        masterTap->slot.store (&masterSlot, std::memory_order_release);
 
-        for (auto& p : masterSlot.peak)
-            p.store (0.0f);
+        for (auto& [id, tap] : newTrackTaps)
+            attachTrackMeter (id, tap);
 
         edit->getTransport().ensureContextAllocated();
         meteredContext = edit->getCurrentPlaybackContext();
@@ -394,12 +450,16 @@ struct engine : private juce::Timer
     // --------------------------------------------------------------------------
     std::unique_ptr<te::Engine> tracktionEngine;
 
-    // Declared before `edit` so it outlives every plugin that points at it.
+    // Declared before `edit` so they outlive every plugin that points at them.
     MeterSlot masterSlot;
+    std::array<MeterSlot, ENGINE_MAX_TRACK_METERS> trackSlots;
+    std::array<bool, ENGINE_MAX_TRACK_METERS> trackSlotUsed {};
+    std::array<int64_t, ENGINE_MAX_TRACK_METERS> trackSlotIds {};
 
     std::unique_ptr<te::Edit> edit;
     std::map<int64_t, te::EditItemID> trackIds, clipIds;
-    juce::ReferenceCountedObjectPtr<MeterTapPlugin> masterTap;
+    TapPtr masterTap;
+    std::map<int64_t, std::pair<int, TapPtr>> trackTaps;   // track id -> (slot, tap)
 
     // Guards edit/meteredContext swaps against the Go poller. The poller only
     // try_locks, so it can never stall the message thread; the audio thread never takes it.
@@ -531,6 +591,7 @@ int engine_build_edit (engine_t* e, const engine_edit_desc_t* d)
 
         std::map<int64_t, te::EditItemID> tracks, clips;
         std::map<int64_t, te::AudioTrack*> byId;
+        std::vector<std::pair<int64_t, engine::TapPtr>> trackTaps;
         te::Track* preceding = engine::precedingFor (*ed, 0, nullptr);
 
         for (int i = 0; i < d->num_tracks; ++i)
@@ -549,6 +610,7 @@ int engine_build_edit (engine_t* e, const engine_edit_desc_t* d)
                 throw std::runtime_error ("could not create track");
 
             engine::applyTrack (*t, tdesc);
+            trackTaps.emplace_back (tdesc.id, engine::addTap (t->pluginList, nullptr));   // slot attached on install
             tracks[tdesc.id] = t->itemID;
             byId[tdesc.id] = t.get();
             preceding = t.get();
@@ -568,10 +630,10 @@ int engine_build_edit (engine_t* e, const engine_edit_desc_t* d)
             clips[cd.id] = e->insertClip (*it->second, cd)->itemID;
         }
 
-        auto tap = engine::addTap (ed->getMasterPluginList(), e->masterSlot);
+        auto tap = engine::addTap (ed->getMasterPluginList(), nullptr);   // slot attached on install
         tap->setGainDb (d->master_gain_db);
 
-        e->installEdit (std::move (ed), std::move (tracks), std::move (clips), std::move (tap));
+        e->installEdit (std::move (ed), std::move (tracks), std::move (clips), std::move (tap), std::move (trackTaps));
         return ENGINE_OK;
     });
 }
@@ -611,7 +673,11 @@ int engine_track_add (engine_t* e, const engine_track_desc_t* d, int32_t index)
             throw std::runtime_error ("could not create track");
 
         engine::applyTrack (*t, *d);
+        auto tap = engine::addTap (t->pluginList, nullptr);
         e->trackIds[d->id] = t->itemID;
+
+        std::lock_guard lock (e->editMutex);
+        e->attachTrackMeter (d->id, tap);
         return ENGINE_OK;
     });
 }
@@ -628,6 +694,11 @@ int engine_track_remove (engine_t* e, int64_t id)
         for (auto* c : t->getClips())
             for (auto it = e->clipIds.begin(); it != e->clipIds.end();)
                 it = it->second == c->itemID ? e->clipIds.erase (it) : std::next (it);
+
+        {
+            std::lock_guard lock (e->editMutex);
+            e->detachTrackMeter (id);
+        }
 
         ed.deleteTrack (t);
         e->trackIds.erase (id);
@@ -811,10 +882,14 @@ int engine_device_name (engine_t* e, char* out, int32_t out_len)
     });
 }
 
-int engine_get_meters (engine_t* e, engine_meters_t* out)
+int engine_get_meters (engine_t* e, engine_meters_t* out,
+                       engine_track_meter_t* tracks, int32_t max_tracks, int32_t* num_tracks)
 {
-    if (e == nullptr || out == nullptr)
+    if (e == nullptr || out == nullptr || (max_tracks > 0 && tracks == nullptr))
         return ENGINE_ERR_BAD_ARG;
+
+    if (num_tracks != nullptr)
+        *num_tracks = 0;
 
     *out = {};
     out->device_sample_rate = e->polled.sampleRate.load();
@@ -845,6 +920,26 @@ int engine_get_meters (engine_t* e, engine_meters_t* out)
 
     for (int ch = 0; ch < n; ++ch)
         out->peak_db[ch] = slot.takeDb (ch);
+
+    int count = 0;
+
+    for (int i = 0; i < ENGINE_MAX_TRACK_METERS && count < max_tracks; ++i)
+    {
+        if (! e->trackSlotUsed[(size_t) i])
+            continue;
+
+        auto& ts = e->trackSlots[(size_t) i];
+        auto& tm = tracks[count++];
+        tm = {};
+        tm.track_id = e->trackSlotIds[(size_t) i];
+        tm.num_channels = juce::jlimit (0, ENGINE_MAX_TRACK_METER_CHANNELS, ts.numChannels.load (std::memory_order_relaxed));
+
+        for (int ch = 0; ch < tm.num_channels; ++ch)
+            tm.peak_db[ch] = ts.takeDb (ch);
+    }
+
+    if (num_tracks != nullptr)
+        *num_tracks = count;
 
     return ENGINE_OK;
 }

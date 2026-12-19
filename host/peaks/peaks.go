@@ -1,4 +1,4 @@
-// Package peaks builds and caches waveform mipmaps per clip.
+// Package peaks builds and caches waveform mipmaps per source file.
 //
 // Level 0 is read from the engine at BaseSamplesPerBin; each higher level halves
 // the resolution by merging pairs of bins (min of mins, max of maxes), so the UI
@@ -7,7 +7,7 @@ package peaks
 
 import (
 	"encoding/binary"
-	"errors"
+	"fmt"
 	"math"
 	"sync"
 
@@ -25,51 +25,50 @@ type mipmap struct {
 	sampleRate  float64
 }
 
+// Reader is what the service needs from the engine.
+type Reader interface {
+	AudioFileInfo(path string) (engine.AudioInfo, error)
+	Peaks(path string, samplesPerBin, maxBins int) ([]float32, int, error)
+}
+
+// Service caches mipmaps by absolute path. Bundle audio files never change
+// content under the same name (import numbers clashes), so the path is the key.
 type Service struct {
-	eng *engine.Engine
+	eng Reader
 
 	mu    sync.Mutex
-	cache map[int]*mipmap
-	clips map[int]source
+	cache map[string]*mipmap
 }
 
-type source struct {
-	path string
-	info engine.AudioInfo
+func NewService(eng Reader) *Service {
+	return &Service{eng: eng, cache: map[string]*mipmap{}}
 }
 
-func NewService(eng *engine.Engine) *Service {
-	return &Service{eng: eng, cache: map[int]*mipmap{}, clips: map[int]source{}}
-}
-
-// Register makes a source file available under id; peaks are computed lazily.
-func (s *Service) Register(id int, path string, info engine.AudioInfo) {
+func (s *Service) get(path string) (*mipmap, error) {
 	s.mu.Lock()
-	s.clips[id] = source{path, info}
-	delete(s.cache, id)
-	s.mu.Unlock()
-}
-
-func (s *Service) get(clipID int) (*mipmap, error) {
-	s.mu.Lock()
-	mm, ok := s.cache[clipID]
-	src, known := s.clips[clipID]
+	mm, ok := s.cache[path]
 	s.mu.Unlock()
 	if ok {
 		return mm, nil
 	}
-	if !known {
-		return nil, errors.New("unknown clip")
+	info, err := s.eng.AudioFileInfo(path)
+	if err != nil {
+		return nil, err
 	}
-
-	info := src.info
-	bins := int(info.NumFrames/BaseSamplesPerBin) + 1
+	frames := info.NumFrames
+	if frames == 0 {
+		frames = int64(info.LengthSec * info.SampleRate)
+	}
+	bins := int(frames/BaseSamplesPerBin) + 1
 	if bins > maxBaseBins {
 		bins = maxBaseBins
 	}
-	base, nch, err := s.eng.Peaks(src.path, BaseSamplesPerBin, bins)
+	base, nch, err := s.eng.Peaks(path, BaseSamplesPerBin, bins)
 	if err != nil {
 		return nil, err
+	}
+	if nch <= 0 || len(base) < 2*nch {
+		return nil, fmt.Errorf("no audio in %s", path)
 	}
 	mm = &mipmap{numChannels: nch, levels: [][]float32{base}, sampleRate: info.SampleRate}
 	for cur := base; len(cur)/(2*nch) > 1; {
@@ -78,7 +77,7 @@ func (s *Service) get(clipID int) (*mipmap, error) {
 	}
 
 	s.mu.Lock()
-	s.cache[clipID] = mm
+	s.cache[path] = mm
 	s.mu.Unlock()
 	return mm, nil
 }
@@ -108,8 +107,8 @@ func halve(src []float32, nch int) []float32 {
 //
 //	u32 samplesPerBin, u32 numBins, u16 numChannels, u16 reserved, f32 sampleRate,
 //	then f32 min/max pairs: [(bin*numChannels + ch)*2 + {0,1}]
-func (s *Service) Encode(clipID, wantSPP int) ([]byte, error) {
-	mm, err := s.get(clipID)
+func (s *Service) Encode(path string, wantSPP int) ([]byte, error) {
+	mm, err := s.get(path)
 	if err != nil {
 		return nil, err
 	}

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Meters } from "./Meters";
-import { Waveform } from "./Waveform";
+import { Tracks, projectLength } from "./Tracks";
 import { session } from "./session";
 
 type Stats = {
@@ -57,7 +57,7 @@ function useStats() {
 
 export function App() {
   useSyncExternalStore(session.subscribe, session.getSnapshot);
-  const state = session.state;
+  const { project, info, status } = session;
   const stats = useStats();
   const [path, setPath] = useState("");
   const [playing, setPlaying] = useState(false);
@@ -75,72 +75,85 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    if (state?.path && !path) setPath(state.path);
-  }, [state?.path, path]);
-
-  useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.code === "Space" && !(e.target instanceof HTMLInputElement)) {
+      if (e.target instanceof HTMLInputElement) return;
+      if (e.code === "Space") {
         e.preventDefault();
         session.send({ type: session.frame?.playing ? "stop" : "play" });
+      } else if (e.code === "KeyS" && (e.metaKey || e.ctrlKey)) {
+        e.preventDefault();
+        if (session.info?.untitled) session.error = "Untitled project: type a path and use Save As";
+        else session.send({ type: "saveProject" });
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const clip = state?.clip;
+  const p = path.trim();
+  const length = project ? projectLength(project) : 0;
+  const hasAudio = length > 0;
 
   return (
     <div className="app">
       <header>
         <div className="brand">daw</div>
-        <form
-          className="load"
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (path.trim()) session.send({ type: "load", path: path.trim() });
-          }}
-        >
+        <div className="title" title={info?.path}>
+          {project?.name ?? "…"}
+          {info?.dirty && <span className="dirty"> •</span>}
+          {info?.untitled && <span className="muted"> (unsaved)</span>}
+        </div>
+        <form className="load" onSubmit={(e) => e.preventDefault()}>
           <input
             value={path}
             onChange={(e) => setPath(e.target.value)}
-            placeholder="/path/to/audio.wav"
+            placeholder="/path/to/audio.wav or /path/to/Song.dawproj"
             spellCheck={false}
           />
-          <button type="submit">Load</button>
+          <button disabled={!p} onClick={() => session.send({ type: "importAudio", path: p })}>
+            Import
+          </button>
+          <button disabled={!p} onClick={() => session.send({ type: "openProject", path: p })}>
+            Open
+          </button>
+          <button disabled={!p} onClick={() => session.send({ type: "saveProjectAs", path: p })}>
+            Save As
+          </button>
         </form>
+        <button disabled={!info || info.untitled || !info.dirty} onClick={() => session.send({ type: "saveProject" })}>
+          Save
+        </button>
+        <button onClick={() => session.send({ type: "newProject" })}>New</button>
         <div className={`conn ${session.connected ? "on" : "off"}`}>
-          {session.connected ? state?.device || "connected" : "disconnected"}
+          {session.connected ? status?.device || "connected" : "disconnected"}
         </div>
       </header>
 
-      {state?.error && <div className="error">{state.error}</div>}
+      {session.error && <div className="error">{session.error}</div>}
 
       <section className="transport">
-        <button
-          className="play"
-          disabled={!clip}
-          onClick={() => session.send({ type: playing ? "stop" : "play" })}
-        >
+        <button className="play" disabled={!hasAudio} onClick={() => session.send({ type: playing ? "stop" : "play" })}>
           {playing ? "■ Stop" : "▶ Play"}
         </button>
-        <button disabled={!clip} onClick={() => session.send({ type: "seek", sec: 0 })}>
+        <button disabled={!hasAudio} onClick={() => session.send({ type: "seek", sec: 0 })}>
           ⏮
         </button>
         <label className="toggle">
           <input
             type="checkbox"
-            checked={state?.looping ?? true}
-            disabled={!clip}
+            checked={info?.looping ?? true}
             onChange={(e) => session.send({ type: "loop", on: e.target.checked })}
           />
           Loop
         </label>
         <div className="pos">
           <LiveText read={readPosition} />
-          {clip && <span className="len"> / {fmtTime(clip.lengthSec)}</span>}
+          {hasAudio && <span className="len"> / {fmtTime(length)}</span>}
         </div>
+        <div className="tempo">
+          {project ? `${project.tempoBpm} bpm ${project.timeSig.num}/${project.timeSig.den}` : ""}
+        </div>
+        <button onClick={() => session.send({ type: "addTrack" })}>+ Track</button>
         <label className="gain">
           Master
           <input
@@ -148,22 +161,15 @@ export function App() {
             min={-60}
             max={6}
             step={0.5}
-            value={state?.gainDb ?? 0}
-            disabled={!clip}
-            onChange={(e) => session.send({ type: "gain", db: Number(e.target.value) })}
+            value={project?.master.gainDb ?? 0}
+            onChange={(e) => session.send({ type: "setMaster", gainDb: Number(e.target.value) })}
           />
-          <span>{(state?.gainDb ?? 0).toFixed(1)} dB</span>
+          <span>{(project?.master.gainDb ?? 0).toFixed(1)} dB</span>
         </label>
       </section>
 
       <main>
-        <div className="track">
-          {clip ? (
-            <Waveform clip={clip} />
-          ) : (
-            <div className="empty">Load an audio file to begin.</div>
-          )}
-        </div>
+        <div className="track">{project ? <Tracks project={project} /> : <div className="empty">Connecting…</div>}</div>
         <Meters />
       </main>
 

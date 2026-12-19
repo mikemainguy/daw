@@ -13,21 +13,27 @@ import (
 	"daw/engine"
 )
 
-// Frame layout v1, little-endian (keep in sync with web/src/protocol.ts):
+// Frame layout v2, little-endian (keep in sync with web/src/protocol.ts):
 //
-//	0  u8   version (1)
+//	0  u8   version (2)
 //	1  u8   flags: bit0 playing, bit1 has-edit
-//	2  u8   numChannels (N)
+//	2  u8   numChannels (N), master
 //	3  u8   reserved
 //	4  u32  seq
 //	8  f64  positionSec
 //	16 f64  serverTimeMs (unix ms, for meter-latency measurement)
 //	24 u32  xruns
 //	28 f32  cpu
-//	32 f32  peakDB[N]
+//	32 f32  master peakDB[N]
+//	then u16 numTracks (T), u16 reserved
+//	then T records of 20 bytes: f64 trackId (exact below 2^53), u8 numChannels,
+//	     u8[3] reserved, f32 peakDB[2] (unused channels are -100)
+//
+// Peaks are post-fader dB since the previous frame, -100 meaning silence.
 const (
-	FrameVersion = 1
-	headerSize   = 32
+	FrameVersion    = 2
+	headerSize      = 32
+	trackRecordSize = 20
 )
 
 type Stats struct {
@@ -41,8 +47,13 @@ type Stats struct {
 	XRunsPlaying   int
 }
 
+// Reader is what the poller needs from the engine.
+type Reader interface {
+	ReadMeters(*engine.Meters) error
+}
+
 type Poller struct {
-	eng      *engine.Engine
+	eng      Reader
 	interval time.Duration
 
 	mu    sync.Mutex
@@ -50,7 +61,7 @@ type Poller struct {
 	stats Stats
 }
 
-func NewPoller(eng *engine.Engine, interval time.Duration) *Poller {
+func NewPoller(eng Reader, interval time.Duration) *Poller {
 	return &Poller{eng: eng, interval: interval, subs: map[chan []byte]struct{}{}}
 }
 
@@ -130,7 +141,12 @@ func encode(m *engine.Meters, seq uint32, hasEdit bool, now time.Time) []byte {
 	if hasEdit {
 		n = m.NumChannels
 	}
-	b := make([]byte, headerSize+4*n)
+	nt := 0
+	if hasEdit {
+		nt = len(m.Tracks)
+	}
+	tracksAt := headerSize + 4*n
+	b := make([]byte, tracksAt+4+trackRecordSize*nt)
 	b[0] = FrameVersion
 	if hasEdit && m.Playing {
 		b[1] |= 1
@@ -147,6 +163,20 @@ func encode(m *engine.Meters, seq uint32, hasEdit bool, now time.Time) []byte {
 	le.PutUint32(b[28:], math.Float32bits(m.CPU))
 	for i := 0; i < n; i++ {
 		le.PutUint32(b[headerSize+4*i:], math.Float32bits(m.PeakDB[i]))
+	}
+	le.PutUint16(b[tracksAt:], uint16(nt))
+	for i := 0; i < nt; i++ {
+		tm := &m.Tracks[i]
+		r := b[tracksAt+4+trackRecordSize*i:]
+		le.PutUint64(r[0:], math.Float64bits(float64(tm.ID)))
+		r[8] = byte(tm.NumChannels)
+		for ch := 0; ch < engine.MaxTrackMeterChannels; ch++ {
+			p := float32(-100)
+			if ch < tm.NumChannels {
+				p = tm.PeakDB[ch]
+			}
+			le.PutUint32(r[12+4*ch:], math.Float32bits(p))
+		}
 	}
 	return b
 }

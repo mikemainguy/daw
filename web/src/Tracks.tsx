@@ -1,0 +1,212 @@
+import { useEffect, useRef, useState } from "react";
+import { fetchPeaks, type Clip, type Peaks, type Project } from "./protocol";
+import { session } from "./session";
+
+// Interim multitrack view: one row per track (header with mute/solo and a live
+// meter, lane with clip waveforms on a shared timeline), playhead, click to seek.
+// The full arrangement view (drag, trim, snap, zoom) is issue iss-c6dqb8x.
+
+const WAVE = "#7aa2f7";
+const CLIP_BG = "#1f2433";
+const CLIP_EDGE = "#3b4261";
+const PLAYHEAD = "#f7768e";
+const METER_LO = "#9ece6a";
+const METER_HI = "#e0af68";
+const METER_CLIP = "#f7768e";
+const MIN_DB = -60;
+
+export const projectLength = (p: Project) =>
+  p.tracks.reduce((end, t) => t.clips.reduce((e, c) => Math.max(e, c.start + c.length), end), 0);
+
+export function Tracks({ project }: { project: Project }) {
+  const lanesRef = useRef<HTMLDivElement>(null);
+  const headRef = useRef<HTMLCanvasElement>(null);
+  const meterRefs = useRef(new Map<number, HTMLCanvasElement>());
+  const span = Math.max(10, projectLength(project) * 1.05);
+
+  // One rAF loop paints the playhead and every track meter.
+  useEffect(() => {
+    let raf = 0;
+    const shown = new Map<number, number>();
+    let last = performance.now();
+    const draw = (now: number) => {
+      raf = requestAnimationFrame(draw);
+      const dt = (now - last) / 1000;
+      last = now;
+      const f = session.frame;
+      const dpr = window.devicePixelRatio || 1;
+
+      const head = headRef.current;
+      if (head) {
+        const w = Math.round(head.clientWidth * dpr), h = Math.round(head.clientHeight * dpr);
+        if (head.width !== w || head.height !== h) {
+          head.width = w;
+          head.height = h;
+        }
+        const g = head.getContext("2d")!;
+        g.clearRect(0, 0, w, h);
+        if (f?.hasEdit) {
+          const x = Math.round((f.positionSec / span) * w);
+          g.fillStyle = PLAYHEAD;
+          g.fillRect(x, 0, Math.max(1, Math.round(dpr)), h);
+        }
+      }
+
+      const peaks = new Map<number, number>();
+      for (const tm of f?.tracks ?? []) peaks.set(tm.trackId, Math.max(-100, ...tm.peakDb));
+      for (const [id, c] of meterRefs.current) {
+        const w = Math.round(c.clientWidth * dpr), h = Math.round(c.clientHeight * dpr);
+        if (c.width !== w || c.height !== h) {
+          c.width = w;
+          c.height = h;
+        }
+        // Instant attack, 24 dB/s release.
+        const target = peaks.get(id) ?? -100;
+        const prev = shown.get(id) ?? -100;
+        const db = target >= prev ? target : Math.max(target, prev - 24 * dt);
+        shown.set(id, db);
+        const t = Math.max(0, Math.min(1, (db - MIN_DB) / -MIN_DB));
+        const g = c.getContext("2d")!;
+        g.clearRect(0, 0, w, h);
+        g.fillStyle = db > -0.1 ? METER_CLIP : db > -12 ? METER_HI : METER_LO;
+        g.fillRect(0, 0, Math.round(t * w), h);
+      }
+      if (f) session.notePainted(f);
+    };
+    raf = requestAnimationFrame(draw);
+    return () => cancelAnimationFrame(raf);
+  }, [span]);
+
+  const seek = (e: React.MouseEvent) => {
+    const r = lanesRef.current!.getBoundingClientRect();
+    const frac = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
+    session.send({ type: "seek", sec: frac * span });
+  };
+
+  if (project.tracks.length === 0) {
+    return <div className="empty">Import an audio file or add a track to begin.</div>;
+  }
+
+  return (
+    <div className="tracks">
+      <div className="heads">
+        {project.tracks.map((t) => (
+          <div key={t.id} className="head">
+            <div className="name" title={t.name}>
+              {t.name}
+            </div>
+            <div className="row">
+              <button
+                className={`ms ${t.mute ? "on mute" : ""}`}
+                onClick={() => session.send({ type: "setTrack", trackId: t.id, mute: !t.mute })}
+              >
+                M
+              </button>
+              <button
+                className={`ms ${t.solo ? "on solo" : ""}`}
+                onClick={() => session.send({ type: "setTrack", trackId: t.id, solo: !t.solo })}
+              >
+                S
+              </button>
+              <canvas
+                className="tmeter"
+                ref={(el) => {
+                  if (el) meterRefs.current.set(t.id, el);
+                  else meterRefs.current.delete(t.id);
+                }}
+              />
+              <button className="x" title="Remove track" onClick={() => session.send({ type: "removeTrack", trackId: t.id })}>
+                ×
+              </button>
+            </div>
+          </div>
+        ))}
+      </div>
+      <div className="lanes" ref={lanesRef} onMouseDown={seek}>
+        {project.tracks.map((t) => (
+          <div key={t.id} className="lane">
+            {t.clips.map((c) => (
+              <ClipView key={c.id} clip={c} span={span} />
+            ))}
+          </div>
+        ))}
+        <canvas className="playhead" ref={headRef} />
+      </div>
+    </div>
+  );
+}
+
+function ClipView({ clip, span }: { clip: Clip; span: number }) {
+  const ref = useRef<HTMLCanvasElement>(null);
+  const [peaks, setPeaks] = useState<Peaks | null>(null);
+  const [px, setPx] = useState({ w: 0, h: 0 });
+
+  useEffect(() => {
+    const el = ref.current!;
+    const ro = new ResizeObserver(([e]) => {
+      const dpr = window.devicePixelRatio || 1;
+      setPx({ w: Math.round(e.contentRect.width * dpr), h: Math.round(e.contentRect.height * dpr) });
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // One bin per device pixel (sample rate assumed 48k until the first response says otherwise).
+  const sr = peaks?.sampleRate ?? 48000;
+  const wantSpp = px.w > 0 ? (clip.length * sr) / px.w : 0;
+  useEffect(() => {
+    if (wantSpp <= 0) return;
+    let cancelled = false;
+    fetchPeaks(clip.source, wantSpp)
+      .then((p) => !cancelled && setPeaks(p))
+      .catch(console.error);
+    return () => {
+      cancelled = true;
+    };
+  }, [clip.source, Math.round(Math.log2(Math.max(1, wantSpp)))]); // refetch only when the mip level changes
+
+  useEffect(() => {
+    const c = ref.current;
+    if (!c || px.w === 0) return;
+    c.width = px.w;
+    c.height = px.h;
+    const g = c.getContext("2d")!;
+    g.fillStyle = CLIP_BG;
+    g.fillRect(0, 0, px.w, px.h);
+    g.strokeStyle = CLIP_EDGE;
+    g.strokeRect(0.5, 0.5, px.w - 1, px.h - 1);
+    if (!peaks) return;
+    const nch = peaks.numChannels;
+    const laneH = px.h / nch;
+    const framesPerPx = (clip.length * peaks.sampleRate) / px.w;
+    const off = clip.offset * peaks.sampleRate;
+    g.fillStyle = WAVE;
+    for (let ch = 0; ch < nch; ch++) {
+      const mid = laneH * ch + laneH / 2;
+      for (let x = 0; x < px.w; x++) {
+        const b0 = Math.floor((off + x * framesPerPx) / peaks.samplesPerBin);
+        const b1 = Math.max(b0 + 1, Math.floor((off + (x + 1) * framesPerPx) / peaks.samplesPerBin));
+        let lo = 1,
+          hi = -1;
+        for (let b = b0; b < b1 && b < peaks.numBins; b++) {
+          const i = (b * nch + ch) * 2;
+          lo = Math.min(lo, peaks.data[i]);
+          hi = Math.max(hi, peaks.data[i + 1]);
+        }
+        if (hi < lo) continue;
+        const y0 = mid - hi * (laneH / 2) * 0.9;
+        const y1 = mid - lo * (laneH / 2) * 0.9;
+        g.fillRect(x, y0, 1, Math.max(1, y1 - y0));
+      }
+    }
+  }, [peaks, px, clip.offset, clip.length]);
+
+  return (
+    <canvas
+      ref={ref}
+      className="clip"
+      title={clip.name}
+      style={{ left: `${(clip.start / span) * 100}%`, width: `${(clip.length / span) * 100}%` }}
+    />
+  );
+}

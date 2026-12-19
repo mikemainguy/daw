@@ -1,0 +1,224 @@
+package session
+
+import (
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+
+	"daw/project"
+)
+
+// Command is one client intent, as JSON. Optional fields are pointers: absent
+// means "leave as is". Field use per type is listed on the edits table.
+type Command struct {
+	Type  string `json:"type"`
+	ReqID string `json:"reqId,omitempty"` // echoed in the result
+
+	Path    string   `json:"path,omitempty"`
+	Name    *string  `json:"name,omitempty"`
+	Color   *string  `json:"color,omitempty"`
+	Index   *int     `json:"index,omitempty"`
+	TrackID int64    `json:"trackId,omitempty"`
+	ClipID  int64    `json:"clipId,omitempty"`
+	Source  string   `json:"source,omitempty"`
+	Start   *float64 `json:"start,omitempty"`
+	Offset  *float64 `json:"offset,omitempty"`
+	Length  *float64 `json:"length,omitempty"`
+	GainDB  *float64 `json:"gainDb,omitempty"`
+	Pan     *float64 `json:"pan,omitempty"`
+	Mute    *bool    `json:"mute,omitempty"`
+	Solo    *bool    `json:"solo,omitempty"`
+	BPM     *float64 `json:"bpm,omitempty"`
+	Num     *int     `json:"num,omitempty"`
+	Den     *int     `json:"den,omitempty"`
+	On      bool     `json:"on,omitempty"`
+}
+
+type editFunc func(s *Session, p *project.Project, c Command) (Result, error)
+
+// edits are the model-changing commands. Each mutates p (a clone); the session
+// validates, reconciles the engine and publishes.
+var edits = map[string]editFunc{
+	// addTrack {name?, index?}
+	"addTrack": func(_ *Session, p *project.Project, c Command) (Result, error) {
+		t := project.Track{ID: p.NewID(), Clips: []project.Clip{}}
+		t.Name = fmt.Sprintf("Track %d", len(p.Tracks)+1)
+		if c.Name != nil {
+			t.Name = *c.Name
+		}
+		if c.Color != nil {
+			t.Color = *c.Color
+		}
+		i := len(p.Tracks)
+		if c.Index != nil && *c.Index >= 0 && *c.Index < i {
+			i = *c.Index
+		}
+		p.Tracks = append(p.Tracks[:i], append([]project.Track{t}, p.Tracks[i:]...)...)
+		return Result{TrackID: t.ID}, nil
+	},
+	// removeTrack {trackId}
+	"removeTrack": func(_ *Session, p *project.Project, c Command) (Result, error) {
+		_, i := p.Track(c.TrackID)
+		if i < 0 {
+			return Result{}, errNoTrack(c.TrackID)
+		}
+		p.Tracks = append(p.Tracks[:i], p.Tracks[i+1:]...)
+		return Result{}, nil
+	},
+	// moveTrack {trackId, index}
+	"moveTrack": func(_ *Session, p *project.Project, c Command) (Result, error) {
+		t, i := p.Track(c.TrackID)
+		if i < 0 {
+			return Result{}, errNoTrack(c.TrackID)
+		}
+		if c.Index == nil {
+			return Result{}, errors.New("moveTrack: no index")
+		}
+		moved := *t
+		p.Tracks = append(p.Tracks[:i], p.Tracks[i+1:]...)
+		j := max(0, min(*c.Index, len(p.Tracks)))
+		p.Tracks = append(p.Tracks[:j], append([]project.Track{moved}, p.Tracks[j:]...)...)
+		return Result{}, nil
+	},
+	// setTrack {trackId, name?, color?, gainDb?, pan?, mute?, solo?}
+	"setTrack": func(_ *Session, p *project.Project, c Command) (Result, error) {
+		t, _ := p.Track(c.TrackID)
+		if t == nil {
+			return Result{}, errNoTrack(c.TrackID)
+		}
+		set(&t.Name, c.Name)
+		set(&t.Color, c.Color)
+		set(&t.GainDB, c.GainDB)
+		set(&t.Pan, c.Pan)
+		set(&t.Mute, c.Mute)
+		set(&t.Solo, c.Solo)
+		return Result{}, nil
+	},
+	// addClip {trackId, source, start?, offset?, length?, gainDb?, name?}
+	// Length defaults to the rest of the source file after offset.
+	"addClip": func(s *Session, p *project.Project, c Command) (Result, error) {
+		t, _ := p.Track(c.TrackID)
+		if t == nil {
+			return Result{}, errNoTrack(c.TrackID)
+		}
+		if err := project.CheckSource(c.Source); err != nil {
+			return Result{}, err
+		}
+		info, err := s.eng.AudioFileInfo(project.SourcePath(s.info.Path, c.Source))
+		if err != nil {
+			return Result{}, err
+		}
+		cl := project.Clip{ID: p.NewID(), Source: c.Source, Name: stem(c.Source)}
+		set(&cl.Name, c.Name)
+		set(&cl.Start, c.Start)
+		set(&cl.Offset, c.Offset)
+		set(&cl.GainDB, c.GainDB)
+		cl.Length = info.LengthSec - cl.Offset
+		set(&cl.Length, c.Length)
+		t.Clips = append(t.Clips, cl)
+		return Result{ClipID: cl.ID}, nil
+	},
+	// setClip {clipId, trackId?, start?, offset?, length?, gainDb?, name?}
+	// A trackId moves the clip to that track.
+	"setClip": func(_ *Session, p *project.Project, c Command) (Result, error) {
+		cl, from := p.Clip(c.ClipID)
+		if cl == nil {
+			return Result{}, fmt.Errorf("no clip %d", c.ClipID)
+		}
+		set(&cl.Name, c.Name)
+		set(&cl.Start, c.Start)
+		set(&cl.Offset, c.Offset)
+		set(&cl.Length, c.Length)
+		set(&cl.GainDB, c.GainDB)
+		if c.TrackID != 0 && c.TrackID != from.ID {
+			to, _ := p.Track(c.TrackID)
+			if to == nil {
+				return Result{}, errNoTrack(c.TrackID)
+			}
+			moved := *cl
+			removeClip(from, cl.ID)
+			to.Clips = append(to.Clips, moved)
+		}
+		return Result{}, nil
+	},
+	// removeClip {clipId}
+	"removeClip": func(_ *Session, p *project.Project, c Command) (Result, error) {
+		cl, t := p.Clip(c.ClipID)
+		if cl == nil {
+			return Result{}, fmt.Errorf("no clip %d", c.ClipID)
+		}
+		removeClip(t, c.ClipID)
+		return Result{}, nil
+	},
+	// setTempo {bpm?, num?, den?}
+	"setTempo": func(_ *Session, p *project.Project, c Command) (Result, error) {
+		set(&p.TempoBPM, c.BPM)
+		set(&p.TimeSig.Num, c.Num)
+		set(&p.TimeSig.Den, c.Den)
+		return Result{}, nil
+	},
+	// setMaster {gainDb}
+	"setMaster": func(_ *Session, p *project.Project, c Command) (Result, error) {
+		set(&p.Master.GainDB, c.GainDB)
+		return Result{}, nil
+	},
+	// renameProject {name}
+	"renameProject": func(_ *Session, p *project.Project, c Command) (Result, error) {
+		set(&p.Name, c.Name)
+		return Result{}, nil
+	},
+	// importAudio {path, trackId?, start?}: copies the file into the bundle and
+	// adds a clip of all of it, on a new track named after it unless trackId is given.
+	"importAudio": func(s *Session, p *project.Project, c Command) (Result, error) {
+		if c.Path == "" {
+			return Result{}, errors.New("importAudio: no path")
+		}
+		info, err := s.eng.AudioFileInfo(c.Path)
+		if err != nil {
+			return Result{}, err
+		}
+		source, err := project.Import(s.info.Path, c.Path)
+		if err != nil {
+			return Result{}, err
+		}
+		var r Result
+		t, _ := p.Track(c.TrackID)
+		if t == nil {
+			if c.TrackID != 0 {
+				return Result{}, errNoTrack(c.TrackID)
+			}
+			nt := project.Track{ID: p.NewID(), Name: stem(source), Clips: []project.Clip{}}
+			p.Tracks = append(p.Tracks, nt)
+			t = &p.Tracks[len(p.Tracks)-1]
+			r.TrackID = nt.ID
+		}
+		cl := project.Clip{ID: p.NewID(), Name: stem(source), Source: source, Length: info.LengthSec}
+		set(&cl.Start, c.Start)
+		t.Clips = append(t.Clips, cl)
+		r.ClipID = cl.ID
+		return r, nil
+	},
+}
+
+func set[T any](dst *T, v *T) {
+	if v != nil {
+		*dst = *v
+	}
+}
+
+func removeClip(t *project.Track, id int64) {
+	for i := range t.Clips {
+		if t.Clips[i].ID == id {
+			t.Clips = append(t.Clips[:i], t.Clips[i+1:]...)
+			return
+		}
+	}
+}
+
+func stem(source string) string {
+	b := filepath.Base(source)
+	return strings.TrimSuffix(b, filepath.Ext(b))
+}
+
+func errNoTrack(id int64) error { return fmt.Errorf("no track %d", id) }

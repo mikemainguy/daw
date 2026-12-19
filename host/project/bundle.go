@@ -141,6 +141,19 @@ func Import(dir, src string) (string, error) {
 	}
 }
 
+// CopySource copies one source file from bundle src to bundle dst, keeping its
+// relative path. Used by save-as.
+func CopySource(srcDir, dstDir, source string) error {
+	if err := CheckSource(source); err != nil {
+		return err
+	}
+	dst := SourcePath(dstDir, source)
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	return copyAtomic(SourcePath(srcDir, source), dst)
+}
+
 func hashFile(p string) ([sha256.Size]byte, error) {
 	var sum [sha256.Size]byte
 	f, err := os.Open(p)

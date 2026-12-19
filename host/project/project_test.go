@@ -281,7 +281,7 @@ func TestImport(t *testing.T) {
 	}
 
 	// The imported source validates as a clip source.
-	if err := checkSource(got); err != nil {
+	if err := CheckSource(got); err != nil {
 		t.Fatal(err)
 	}
 }
