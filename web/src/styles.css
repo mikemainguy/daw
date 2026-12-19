@@ -109,9 +109,10 @@ footer {
 button.link { background: none; border: none; padding: 0; color: var(--muted); text-decoration: underline; font-size: 11px; cursor: pointer; }
 .head .name { flex: 1; min-width: 0; }
 .head select.input { font-size: 11px; width: 96px; flex: none; }
-.ms.arm { color: #f7768e; }
-.ms.arm.on { background: #f7768e; color: #111; }
-.ms.arm.warn { outline: 1px solid #e0af68; }
+.head .arm { height: 20px; padding: 0 6px; white-space: nowrap; flex: none; font-size: 11px; color: #f7768e; border: 1px solid #f7768e; }
+.head .arm.on { background: #f7768e; color: #111; }
+.head .arm.warn { border-color: #e0af68; color: #e0af68; }
+.head .arm:disabled { opacity: 0.35; }
 .transport .rec { color: #f7768e; }
 .transport .rec.on { background: #f7768e; color: #111; animation: recpulse 1s ease-in-out infinite alternate; }
 @keyframes recpulse { from { opacity: 1; } to { opacity: 0.6; } }

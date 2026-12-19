@@ -19,17 +19,30 @@ import (
 // undoable "Record" edit, each on top of what it was recorded over (que-smwjfjd).
 // While a pass runs, commands that would disturb it are refused (whileRecording).
 
-// record starts a record pass at the current position.
+// record starts a record pass at the current position. With nothing armed and
+// exactly one track that has an audio input, it arms that track first.
 func (s *Session) record() error {
 	if s.info.Recording {
 		return nil
 	}
 	armedAudio := false
+	var withAudio []int64
 	for _, t := range s.model.Tracks {
-		armedAudio = armedAudio || s.armed[t.ID] && t.Input != nil && t.Input.Kind == project.InputAudio
+		if t.Input != nil && t.Input.Kind == project.InputAudio {
+			withAudio = append(withAudio, t.ID)
+			armedAudio = armedAudio || s.armed[t.ID]
+		}
 	}
 	if !armedAudio {
-		return errors.New("record: arm a track that has an audio input")
+		switch {
+		case len(withAudio) == 0:
+			return errors.New("record: choose an audio input for a track first (the menu next to its name)")
+		case len(withAudio) > 1:
+			return errors.New("record: arm the tracks to record (the red ● next to M and S)")
+		}
+		if err := s.arm(withAudio[0], true); err != nil {
+			return err
+		}
 	}
 	dir := filepath.Join(s.info.Path, project.AudioDir)
 	if err := os.MkdirAll(dir, 0o755); err != nil {

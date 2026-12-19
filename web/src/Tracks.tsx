@@ -7,8 +7,9 @@ import { session } from "./session";
 // The full arrangement view (drag, trim, snap, zoom) is issue iss-c6dqb8x.
 
 const WAVE = "#7aa2f7";
-const CLIP_BG = "#1f2433";
-const CLIP_EDGE = "#3b4261";
+const CLIP_BG = "#26304d";
+const CLIP_EDGE = "#7aa2f7";
+const CLIP_LABEL = "#c0caf5";
 const PLAYHEAD = "#f7768e";
 const METER_LO = "#9ece6a";
 const METER_HI = "#e0af68";
@@ -201,12 +202,12 @@ function ArmButton({ track }: { track: Track }) {
         : "Arm for recording";
   return (
     <button
-      className={`ms arm ${armed ? "on" : ""} ${notReady ? "warn" : ""}`}
+      className={`arm ${armed ? "on" : ""} ${notReady ? "warn" : ""}`}
       disabled={!track.input || session.info?.recording}
       title={title}
       onClick={() => session.send({ type: "armTrack", trackId: track.id, on: !armed })}
     >
-      ●
+      ● Arm
     </button>
   );
 }
@@ -246,10 +247,15 @@ function ClipView({ clip, span }: { clip: Clip; span: number }) {
     c.width = px.w;
     c.height = px.h;
     const g = c.getContext("2d")!;
+    const dpr = window.devicePixelRatio || 1;
     g.fillStyle = CLIP_BG;
     g.fillRect(0, 0, px.w, px.h);
     g.strokeStyle = CLIP_EDGE;
+    g.lineWidth = Math.max(1, dpr);
     g.strokeRect(0.5, 0.5, px.w - 1, px.h - 1);
+    g.fillStyle = CLIP_LABEL;
+    g.font = `${11 * dpr}px system-ui, sans-serif`;
+    g.fillText(clip.name, 4 * dpr, 12 * dpr, Math.max(0, px.w - 8 * dpr));
     if (!peaks) return;
     const nch = peaks.numChannels;
     const laneH = px.h / nch;
@@ -274,7 +280,7 @@ function ClipView({ clip, span }: { clip: Clip; span: number }) {
         g.fillRect(x, y0, 1, Math.max(1, y1 - y0));
       }
     }
-  }, [peaks, px, clip.offset, clip.length]);
+  }, [peaks, px, clip.offset, clip.length, clip.name]);
 
   return (
     <canvas

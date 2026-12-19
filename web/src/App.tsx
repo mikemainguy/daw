@@ -174,8 +174,7 @@ export function App() {
         </button>
         <button
           className={`rec ${info?.recording ? "on" : ""}`}
-          disabled={!info?.recording && !info?.armed.length}
-          title={info?.armed.length ? "Record armed tracks (R)" : "Arm a track to record"}
+          title={info?.armed.length ? "Record armed tracks (R)" : "Record (R): arms the track with an input if there is only one"}
           onClick={() => session.send({ type: info?.recording ? "stop" : "record" })}
         >
           ● Rec

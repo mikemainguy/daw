@@ -468,11 +468,23 @@ func TestRecordPass(t *testing.T) {
 	bass := apply(t, s, Command{Type: "addTrack", Name: ptr("Bass")}).TrackID
 	old := apply(t, s, Command{Type: "importAudio", Path: writeAudio(t, "old.wav", 3000), TrackID: drums}).ClipID
 	if _, err := s.Apply(Command{Type: "record"}); err == nil {
-		t.Fatal("recorded with nothing armed")
+		t.Fatal("recorded with no input")
 	}
 	mic := project.Input{Kind: project.InputAudio, Device: "Yeti", Channels: 1}
 	apply(t, s, Command{Type: "setTrackInput", TrackID: drums, Input: &mic})
+	// With one track that has an input, record arms it; with two, it asks.
+	apply(t, s, Command{Type: "record"})
+	if !slices.Equal(s.info.Armed, []int64{drums}) {
+		t.Fatalf("record did not arm the only track with an input: %v", s.info.Armed)
+	}
+	must(t, f.Stop())
+	must(t, s.pollRecording())
+	apply(t, s, Command{Type: "undo"})
+	apply(t, s, Command{Type: "armTrack", TrackID: drums, On: false})
 	apply(t, s, Command{Type: "setTrackInput", TrackID: bass, Input: &mic})
+	if _, err := s.Apply(Command{Type: "record"}); err == nil {
+		t.Fatal("recorded with two inputs and nothing armed")
+	}
 	apply(t, s, Command{Type: "armTrack", TrackID: drums, On: true})
 	apply(t, s, Command{Type: "armTrack", TrackID: bass, On: true})
 	must(t, f.SetPosition(1))
