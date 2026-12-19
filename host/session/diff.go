@@ -220,7 +220,7 @@ func (s *Session) applyDiff(a, b *project.Project) error {
 				return err
 			}
 		case had && (o.trackID != n.trackID || o.clip.Start != n.clip.Start || o.clip.Offset != n.clip.Offset ||
-			o.clip.Length != n.clip.Length || o.clip.GainDB != n.clip.GainDB):
+			o.clip.Length != n.clip.Length || o.clip.GainDB != n.clip.GainDB || o.clip.Layer != n.clip.Layer):
 			if err := e.SetClip(desc); err != nil {
 				return err
 			}

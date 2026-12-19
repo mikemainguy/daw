@@ -37,6 +37,13 @@ export function Tracks({ project }: { project: Project }) {
   const inputMeterRefs = useRef(new Map<number, HTMLCanvasElement>());
   const span = Math.max(10, projectLength(project) * 1.05);
   const [fxTrack, setFxTrack] = useState<number | null>(null);
+  const [takesOpen, setTakesOpen] = useState<Set<number>>(new Set());
+  const toggleTakes = (id: number) =>
+    setTakesOpen((s) => {
+      const n = new Set(s);
+      if (!n.delete(id)) n.add(id);
+      return n;
+    });
   const fxTypes = useEffectTypes();
   const fxOpen = project.tracks.find((t) => t.id === fxTrack);
 
@@ -131,89 +138,145 @@ export function Tracks({ project }: { project: Project }) {
     <div className="tracks">
       <div className="heads">
         {project.tracks.map((t) => (
-          <div key={t.id} className="head">
-            <div className="row">
-              <div className="name" title={t.name}>
-                {t.name}
+          <div key={t.id}>
+            <div className="head">
+              <div className="row">
+                <div className="name" title={t.name}>
+                  {t.name}
+                </div>
+                <InputPicker track={t} />
               </div>
-              <InputPicker track={t} />
-            </div>
-            <InputLevel
-              track={t}
-              meterRef={(el) => {
-                if (el) inputMeterRefs.current.set(t.id, el);
-                else inputMeterRefs.current.delete(t.id);
-              }}
-            />
-            <div className="row">
-              <button
-                className={`ms ${t.mute ? "on mute" : ""}`}
-                onClick={() =>
-                  session.send({
-                    type: "setTrack",
-                    trackId: t.id,
-                    mute: !t.mute,
-                  })
-                }
-              >
-                M
-              </button>
-              <button
-                className={`ms ${t.solo ? "on solo" : ""}`}
-                onClick={() =>
-                  session.send({
-                    type: "setTrack",
-                    trackId: t.id,
-                    solo: !t.solo,
-                  })
-                }
-              >
-                S
-              </button>
-              <ArmButton track={t} />
-              <button
-                className={`fxbtn ${t.effects?.length ? "has" : ""} ${fxTrack === t.id ? "open" : ""}`}
-                title={
-                  t.effects?.length
-                    ? t.effects
-                        .map(
-                          (e) =>
-                            fxTypes.find((x) => x.type === e.type)?.name ??
-                            "Missing plugin",
-                        )
-                        .join(" → ")
-                    : "Effects"
-                }
-                onClick={() => setFxTrack(fxTrack === t.id ? null : t.id)}
-              >
-                FX{t.effects?.length ? ` ${t.effects.length}` : ""}
-              </button>
-              <canvas
-                className="tmeter"
-                ref={(el) => {
-                  if (el) meterRefs.current.set(t.id, el);
-                  else meterRefs.current.delete(t.id);
+              <InputLevel
+                track={t}
+                meterRef={(el) => {
+                  if (el) inputMeterRefs.current.set(t.id, el);
+                  else inputMeterRefs.current.delete(t.id);
                 }}
               />
-              <button
-                className="x"
-                title="Remove track"
-                onClick={() =>
-                  session.send({ type: "removeTrack", trackId: t.id })
-                }
-              >
-                ×
-              </button>
+              <div className="row">
+                <button
+                  className={`ms ${t.mute ? "on mute" : ""}`}
+                  onClick={() =>
+                    session.send({
+                      type: "setTrack",
+                      trackId: t.id,
+                      mute: !t.mute,
+                    })
+                  }
+                >
+                  M
+                </button>
+                <button
+                  className={`ms ${t.solo ? "on solo" : ""}`}
+                  onClick={() =>
+                    session.send({
+                      type: "setTrack",
+                      trackId: t.id,
+                      solo: !t.solo,
+                    })
+                  }
+                >
+                  S
+                </button>
+                <ArmButton track={t} />
+                {hasCovered(t.clips) && (
+                  <button
+                    className={`takesbtn ${takesOpen.has(t.id) ? "open" : ""}`}
+                    title="Show every take on this track and choose which one plays"
+                    onClick={() => toggleTakes(t.id)}
+                  >
+                    Takes {t.clips.length}
+                  </button>
+                )}
+                <button
+                  className={`fxbtn ${t.effects?.length ? "has" : ""} ${fxTrack === t.id ? "open" : ""}`}
+                  title={
+                    t.effects?.length
+                      ? t.effects
+                          .map(
+                            (e) =>
+                              fxTypes.find((x) => x.type === e.type)?.name ??
+                              "Missing plugin",
+                          )
+                          .join(" → ")
+                      : "Effects"
+                  }
+                  onClick={() => setFxTrack(fxTrack === t.id ? null : t.id)}
+                >
+                  FX{t.effects?.length ? ` ${t.effects.length}` : ""}
+                </button>
+                <canvas
+                  className="tmeter"
+                  ref={(el) => {
+                    if (el) meterRefs.current.set(t.id, el);
+                    else meterRefs.current.delete(t.id);
+                  }}
+                />
+                <button
+                  className="x"
+                  title="Remove track"
+                  onClick={() =>
+                    session.send({ type: "removeTrack", trackId: t.id })
+                  }
+                >
+                  ×
+                </button>
+              </div>
             </div>
+            {takesOpen.has(t.id) &&
+              hasCovered(t.clips) &&
+              takes(t.clips).map(({ clip, heard }) => (
+                <div key={clip.id} className={`takehead ${heard}`}>
+                  <span className="takename" title={clip.name}>
+                    {clip.name}
+                    <span className="when">
+                      {clip.start.toFixed(1)}–
+                      {(clip.start + clip.length).toFixed(1)} s
+                    </span>
+                  </span>
+                  <span className="takestate">{HEARD[heard]}</span>
+                  <button
+                    className="x"
+                    title="Delete this take (Undo brings it back)"
+                    onClick={() =>
+                      session.send({ type: "removeClip", clipId: clip.id })
+                    }
+                  >
+                    ×
+                  </button>
+                </div>
+              ))}
           </div>
         ))}
       </div>
       <div className="lanes" ref={lanesRef} onMouseDown={seek}>
         {project.tracks.map((t) => (
-          <div key={t.id} className="lane">
-            {stacked(t.clips).map((c) => (
-              <ClipView key={c.id} clip={c} span={span} />
-            ))}
+          <div key={t.id}>
+            <div className="lane">
+              {stacked(t.clips).map((c) => (
+                <ClipView key={c.id} clip={c} span={span} />
+              ))}
+            </div>
+            {takesOpen.has(t.id) &&
+              hasCovered(t.clips) &&
+              takes(t.clips).map(({ clip, heard }) => (
+                <div
+                  key={clip.id}
+                  className={`takelane ${heard}`}
+                  title={
+                    heard === "heard"
+                      ? `${clip.name} plays`
+                      : `Click to play ${clip.name} here (the others stay underneath)`
+                  }
+                  onMouseDown={(e) => {
+                    e.stopPropagation();
+                    if (heard !== "heard")
+                      session.send({ type: "chooseTake", clipId: clip.id });
+                  }}
+                >
+                  <ClipView clip={clip} span={span} />
+                </div>
+              ))}
           </div>
         ))}
         <canvas className="playhead" ref={headRef} />
@@ -226,6 +289,52 @@ export function Tracks({ project }: { project: Project }) {
 }
 
 /** Clips bottom to top, so the one that is heard is drawn over the others. */
+// Take lanes (iss-33x376w): where clips overlap only the top one is heard, but
+// the others are kept; these rows show each and let the user choose.
+const above = (a: Clip, b: Clip) =>
+  (a.layer ?? 0) > (b.layer ?? 0) ||
+  ((a.layer ?? 0) === (b.layer ?? 0) && a.id > b.id);
+const overlaps = (a: Clip, b: Clip) =>
+  a.start < b.start + b.length && b.start < a.start + a.length;
+const hasCovered = (clips: Clip[]) =>
+  clips.some((c) => clips.some((o) => o !== c && overlaps(o, c)));
+type Heard = "heard" | "partly" | "hidden";
+const HEARD: Record<Heard, string> = {
+  heard: "plays",
+  partly: "partly heard",
+  hidden: "hidden",
+};
+/** Each clip, newest first, with how much of it is heard (not covered by one above). */
+const takes = (clips: Clip[]) =>
+  clips
+    .slice()
+    .sort((a, b) => b.id - a.id)
+    .map((clip) => {
+      // Sum the covered length: merge the spans of the clips above it.
+      const spans = clips
+        .filter((o) => o !== clip && above(o, clip) && overlaps(o, clip))
+        .map((o) => [
+          Math.max(o.start, clip.start),
+          Math.min(o.start + o.length, clip.start + clip.length),
+        ])
+        .sort((a, b) => a[0] - b[0]);
+      let covered = 0,
+        end = -Infinity;
+      for (const [s, e] of spans) {
+        if (e > end) {
+          covered += e - Math.max(s, end);
+          end = e;
+        }
+      }
+      const heard: Heard =
+        covered <= 1e-6
+          ? "heard"
+          : covered >= clip.length - 1e-6
+            ? "hidden"
+            : "partly";
+      return { clip, heard };
+    });
+
 const stacked = (clips: Clip[]) =>
   clips.slice().sort((a, b) => (a.layer ?? 0) - (b.layer ?? 0) || a.id - b.id);
 

@@ -230,6 +230,8 @@ export type Command =
   | ({ type: "setTrackEffects"; trackId: number; effects: Effect[] } & Gesture)
   /** opens a plugin effect's own window on the daw's Mac */
   | { type: "openEffectWindow"; effectId: number }
+  /** take lanes: this clip becomes the one heard where clips overlap (undoable) */
+  | { type: "chooseTake"; clipId: number }
   /** the device's own input gain for the track's channels (not undoable, not saved) */
   | { type: "setInputGain"; trackId: number; inputGain: number }
   | ({

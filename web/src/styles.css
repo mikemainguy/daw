@@ -78,7 +78,7 @@ footer {
 .title .muted, .tempo { color: var(--muted); font-weight: 400; }
 
 /* interim multitrack view */
-.tracks { display: grid; grid-template-columns: 220px 1fr; height: 100%; overflow-y: auto; }
+.tracks { display: grid; grid-template-columns: 260px 1fr; height: 100%; overflow-y: auto; }
 .heads { border-right: 1px solid var(--border); }
 .head, .lane { height: 84px; border-bottom: 1px solid var(--border); box-sizing: border-box; }
 .head { padding: 6px 8px; display: flex; flex-direction: column; gap: 6px; }
@@ -158,3 +158,18 @@ button.link { background: none; border: none; padding: 0; color: var(--muted); t
 .imeter { height: 6px; }
 .ingain { width: 72px; flex: none; height: 12px; }
 .nogain { font-size: 10px; color: var(--muted, #8089a8); flex: none; }
+/* take lanes (iss-33x376w) */
+.takehead, .takelane { height: 36px; border-bottom: 1px solid var(--border); box-sizing: border-box; background: #151822; }
+.takehead { display: flex; align-items: center; gap: 6px; padding: 0 8px 0 20px; font-size: 11px; }
+.takename { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.takestate { color: var(--muted, #8089a8); flex: none; }
+.takehead.heard .takestate { color: #9ece6a; }
+.takehead .x { width: 18px; height: 18px; padding: 0; }
+.takelane { position: relative; cursor: pointer; }
+.takelane.heard { cursor: default; }
+.takelane.hidden .clip { opacity: 0.45; }
+.takelane.partly .clip { opacity: 0.75; }
+.takelane:hover:not(.heard) { background: #1c2030; }
+.takesbtn { font-size: 11px; height: 20px; padding: 0 6px; white-space: nowrap; flex: none; }
+.takename .when { color: var(--muted, #8089a8); margin-left: 6px; }
+.takesbtn.open { background: #3d59a1; }

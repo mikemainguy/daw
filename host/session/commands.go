@@ -208,6 +208,17 @@ var edits = map[string]editFunc{
 		}
 		return Result{}, nil
 	},
+	// chooseTake {clipId}: the clip becomes the one heard where it overlaps others
+	// on its track (take lanes, iss-33x376w). Nothing is lost: the others stay
+	// underneath. Already on top: no change, no undo step.
+	"chooseTake": func(_ *Session, p *project.Project, c Command) (Result, error) {
+		cl, t := p.Clip(c.ClipID)
+		if cl == nil {
+			return Result{}, fmt.Errorf("no clip %d", c.ClipID)
+		}
+		raise(p, t, cl)
+		return Result{}, nil
+	},
 	// removeClip {clipId}
 	"removeClip": func(_ *Session, p *project.Project, c Command) (Result, error) {
 		cl, t := p.Clip(c.ClipID)
