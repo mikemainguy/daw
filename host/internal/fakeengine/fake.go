@@ -20,16 +20,17 @@ import (
 // among audio tracks, removing a track removes its clips) so tests can check
 // that the engine always ends up holding exactly the model.
 type Engine struct {
-	Plugins []string                     // descriptions given to SetPlugins; a plugin effect's type is engine.PluginPrefix+desc
-	Windows map[int64]map[string]float64 // open plugin windows: effect id -> their values
-	Order   []int64
-	Tracks  map[int64]engine.TrackDesc
-	Clips   map[int64]engine.ClipDesc
-	Tempo   [3]float64
-	Master  float32
-	Loop    [2]float64
-	Calls   []string
-	FailOn  string // method name that returns an error
+	Plugins    []string                     // descriptions given to SetPlugins; a plugin effect's type is engine.PluginPrefix+desc
+	Windows    map[int64]map[string]float64 // open plugin windows: effect id -> their values
+	InputGains map[int64]float64            // SetTrackInputGain, by track
+	Order      []int64
+	Tracks     map[int64]engine.TrackDesc
+	Clips      map[int64]engine.ClipDesc
+	Tempo      [3]float64
+	Master     float32
+	Loop       [2]float64
+	Calls      []string
+	FailOn     string // method name that returns an error
 	// Inputs and Armed mirror the shim's per-track input wishes.
 	Inputs map[int64]engine.InputDesc
 	Armed  map[int64]bool
@@ -256,6 +257,23 @@ func (f *Engine) OpenEffectWindow(id int64) error {
 		}
 	}
 	return engine.ErrBadArg
+}
+
+// SetTrackInputGain records the device gain set for a track with an audio input.
+func (f *Engine) SetTrackInputGain(id int64, gain float64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.call("SetTrackInputGain"); err != nil {
+		return err
+	}
+	if in, ok := f.Inputs[id]; !ok || in.Kind != engine.InputAudio {
+		return engine.ErrBadArg
+	}
+	if f.InputGains == nil {
+		f.InputGains = map[int64]float64{}
+	}
+	f.InputGains[id] = gain
+	return nil
 }
 
 // SetWindowValue is the user turning a knob in an effect's window.

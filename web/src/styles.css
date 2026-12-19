@@ -80,7 +80,7 @@ footer {
 /* interim multitrack view */
 .tracks { display: grid; grid-template-columns: 220px 1fr; height: 100%; overflow-y: auto; }
 .heads { border-right: 1px solid var(--border); }
-.head, .lane { height: 64px; border-bottom: 1px solid var(--border); box-sizing: border-box; }
+.head, .lane { height: 84px; border-bottom: 1px solid var(--border); box-sizing: border-box; }
 .head { padding: 6px 8px; display: flex; flex-direction: column; gap: 6px; }
 .head .name { font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .head .row { display: flex; align-items: center; gap: 4px; }
@@ -153,3 +153,8 @@ button.link { background: none; border: none; padding: 0; color: var(--muted); t
 .fx-missing { margin: 4px 0 0; font-size: 11px; color: #e0a060; }
 .fx-more { margin-top: 2px; font-size: 11px; }
 .fx-window { font-size: 11px; padding: 1px 6px; }
+.head .inrow { min-height: 14px; }
+.inlabel { font-size: 10px; color: var(--muted, #8089a8); width: 14px; flex: none; }
+.imeter { height: 6px; }
+.ingain { width: 72px; flex: none; height: 12px; }
+.nogain { font-size: 10px; color: var(--muted, #8089a8); flex: none; }

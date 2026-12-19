@@ -290,6 +290,18 @@ int engine_set_loop_range(engine_t*, double start_sec, double end_sec);
 int engine_get_meters(engine_t*, engine_meters_t* out,
                       engine_track_meter_t* tracks, int32_t max_tracks, int32_t* num_tracks);
 
+/* Input meters (iss-3n5n0cg): for each track with an available audio input, the
+ * peak of its input channels (up to 2) since the last call, straight from the
+ * device: before effects, fader, arming or monitoring. Lock-free, any thread. */
+int engine_get_input_meters(engine_t*, engine_track_meter_t* out, int32_t max, int32_t* num);
+
+/* The device's own input gain for a track's input channels, 0..1 (dec-n5ev2dd):
+ * per channel where the device has it, else the device's master input gain.
+ * ENGINE_ERR_BAD_ARG when the track has no audio input or the device has no
+ * gain to set. The current value is engine_input_status's "gain" (absent when
+ * the device has none). Shared by every track on those channels. */
+int engine_set_track_input_gain(engine_t*, int64_t track_id, float gain);
+
 /* Audio files (any non-audio thread). */
 int engine_audio_file_info(engine_t*, const char* path, engine_audio_info_t* out);
 

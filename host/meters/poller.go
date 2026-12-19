@@ -28,10 +28,13 @@ import (
 //	then u16 numTracks (T), u16 reserved
 //	then T records of 20 bytes: f64 trackId (exact below 2^53), u8 numChannels,
 //	     u8[3] reserved, f32 peakDB[2] (unused channels are -100)
+//	then u16 numInputs (I), u16 reserved, then I records like the tracks' (v3):
+//	     each audio-input track's input level, straight from the device
 //
-// Peaks are post-fader dB since the previous frame, -100 meaning silence.
+// Peaks are dB since the previous frame, -100 meaning silence; track and master
+// peaks are post-fader. Input meters are sent even with no edit.
 const (
-	FrameVersion    = 2
+	FrameVersion    = 3
 	headerSize      = 32
 	trackRecordSize = 20
 )
@@ -146,7 +149,9 @@ func encode(m *engine.Meters, seq uint32, hasEdit bool, now time.Time) []byte {
 		nt = len(m.Tracks)
 	}
 	tracksAt := headerSize + 4*n
-	b := make([]byte, tracksAt+4+trackRecordSize*nt)
+	inputsAt := tracksAt + 4 + trackRecordSize*nt
+	ni := len(m.Inputs)
+	b := make([]byte, inputsAt+4+trackRecordSize*ni)
 	b[0] = FrameVersion
 	if hasEdit && m.Playing {
 		b[1] |= 1
@@ -164,10 +169,18 @@ func encode(m *engine.Meters, seq uint32, hasEdit bool, now time.Time) []byte {
 	for i := 0; i < n; i++ {
 		le.PutUint32(b[headerSize+4*i:], math.Float32bits(m.PeakDB[i]))
 	}
-	le.PutUint16(b[tracksAt:], uint16(nt))
-	for i := 0; i < nt; i++ {
-		tm := &m.Tracks[i]
-		r := b[tracksAt+4+trackRecordSize*i:]
+	putMeters(b[tracksAt:], m.Tracks[:nt])
+	putMeters(b[inputsAt:], m.Inputs)
+	return b
+}
+
+// putMeters writes u16 count, u16 reserved, then the 20-byte records.
+func putMeters(b []byte, ms []engine.TrackMeter) {
+	le := binary.LittleEndian
+	le.PutUint16(b, uint16(len(ms)))
+	for i := range ms {
+		tm := &ms[i]
+		r := b[4+trackRecordSize*i:]
 		le.PutUint64(r[0:], math.Float64bits(float64(tm.ID)))
 		r[8] = byte(tm.NumChannels)
 		for ch := 0; ch < engine.MaxTrackMeterChannels; ch++ {
@@ -178,5 +191,4 @@ func encode(m *engine.Meters, seq uint32, hasEdit bool, now time.Time) []byte {
 			le.PutUint32(r[12+4*ch:], math.Float32bits(p))
 		}
 	}
-	return b
 }

@@ -12,6 +12,7 @@
 #pragma once
 
 #include <string>
+#include <optional>
 #include <vector>
 
 namespace daw::coreaudio
@@ -28,6 +29,15 @@ struct InputDevice
 // Every device with input channels, in system order, except aggregates named
 // aggregateName (ours) or JUCE's private ones.
 std::vector<InputDevice> listInputDevices();
+
+// The device's own input gain, 0..1 (the Input slider in System Settings), for
+// channels [first, first + count) (0-based): their per-channel gains (averaged)
+// where the device has them, else its master gain; nullopt when the device has
+// neither or is not found (dec-n5ev2dd).
+std::optional<float> inputGain (const std::string& device, int first, int count);
+
+// Sets that gain; false when the device has none.
+bool setInputGain (const std::string& device, int first, int count, float value);
 
 // A private aggregate of input devices. Destroyed with the object; CoreAudio
 // also drops private aggregates when the process exits.

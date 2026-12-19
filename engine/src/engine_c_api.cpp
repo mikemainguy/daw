@@ -59,6 +59,66 @@ struct MeterSlot
 };
 
 //==============================================================================
+// Input meters (iss-3n5n0cg): a second callback on the open device sees every
+// active input channel, whatever is armed or monitored, and keeps a peak per
+// channel. The audio thread only does atomic max-updates (pri-0f6tvp1); readers
+// take-and-clear. Channels are as the callback gets them: the device's active
+// input channels, packed.
+struct InputPeakTap : public juce::AudioIODeviceCallback
+{
+    static constexpr int maxChannels = 128;
+    std::array<std::atomic<float>, maxChannels> peak {};
+    std::atomic<int> numChannels { 0 };
+
+    void audioDeviceIOCallbackWithContext (const float* const* in, int numIn, float* const* out, int numOut,
+                                           int numSamples, const juce::AudioIODeviceCallbackContext&) override
+    {
+        for (int i = 0; i < numOut; ++i)
+            if (out[i] != nullptr)
+                juce::FloatVectorOperations::clear (out[i], numSamples);   // we add nothing to the output
+
+        const int n = std::min (numIn, maxChannels);
+        numChannels.store (n, std::memory_order_relaxed);
+
+        for (int ch = 0; ch < n; ++ch)
+        {
+            if (in[ch] == nullptr)
+                continue;
+
+            const auto r = juce::FloatVectorOperations::findMinAndMax (in[ch], numSamples);
+            const float m = std::max (std::abs (r.getStart()), std::abs (r.getEnd()));
+            auto& p = peak[(size_t) ch];
+            float cur = p.load (std::memory_order_relaxed);
+
+            while (m > cur && ! p.compare_exchange_weak (cur, m, std::memory_order_acq_rel, std::memory_order_relaxed))
+            {
+            }
+        }
+    }
+
+    void audioDeviceAboutToStart (juce::AudioIODevice*) override  {}
+    void audioDeviceStopped() override                            { numChannels.store (0, std::memory_order_relaxed); }
+
+    float take (int ch) noexcept { return peak[(size_t) ch].exchange (0.0f, std::memory_order_acq_rel); }
+};
+
+// Which input-tap channels each track with an audio input reads, built on the
+// message thread and read lock-free by the meter poll (a momentarily mixed
+// entry while it changes is harmless for a meter).
+struct InputMeterMap
+{
+    struct Entry
+    {
+        std::atomic<int64_t> trackId { 0 };
+        std::atomic<int> count { 0 };
+        std::array<std::atomic<int>, 2> ch {};
+    };
+
+    std::array<Entry, ENGINE_MAX_TRACK_METERS> entries {};
+    std::atomic<int> size { 0 };
+};
+
+//==============================================================================
 // A pass-through plugin placed last in a chain: applies a smoothed gain (used as
 // the master fader, so the master meter is post-fader) and publishes per-channel
 // peaks into a MeterSlot. The slot is attached by the message thread after the
@@ -274,6 +334,7 @@ struct engine : private juce::Timer, private te::TransportControl::Listener
         auto& dm = tracktionEngine->getDeviceManager();
         dm.setMidiDeviceScanIntervalSeconds (midiScanSeconds);
         dm.rescanMidiDeviceList();
+        dm.deviceManager.addAudioCallback (&inputTap);
         formats.registerBasicFormats();
         startTimerHz (20);
     }
@@ -281,6 +342,7 @@ struct engine : private juce::Timer, private te::TransportControl::Listener
     ~engine() override
     {
         stopTimer();
+        tracktionEngine->getDeviceManager().deviceManager.removeAudioCallback (&inputTap);
         daw::plugins::windows().closeAll();   // they hold plugins of the edit
         daw::fx::pending().clear();
         {
@@ -302,6 +364,7 @@ struct engine : private juce::Timer, private te::TransportControl::Listener
     void timerCallback() override
     {
         daw::fx::applyPending();   // plugin values waiting for their instance
+        updateInputMeterMap();
 
         // Tracktion stops transports when it rebuilds devices (e.g. its first MIDI
         // scan after startup). The user's intent lives here, so resync to it.
@@ -684,6 +747,47 @@ struct engine : private juce::Timer, private te::TransportControl::Listener
         }
     }
 
+    // Rebuilds which input-tap channels each audio-input track reads: device
+    // channel d is the k-th active input channel of the open device.
+    void updateInputMeterMap()
+    {
+        auto* dev = tracktionEngine->getDeviceManager().deviceManager.getCurrentAudioDevice();
+        const auto active = dev != nullptr ? dev->getActiveInputChannels() : juce::BigInteger();
+        int n = 0;
+
+        for (auto& [id, w] : wantedInputs)
+        {
+            if (w.kind != ENGINE_INPUT_AUDIO || n >= ENGINE_MAX_TRACK_METERS)
+                continue;
+
+            auto chans = inputChannelsOf (w.device);
+
+            if (! chans || w.first + w.count > chans->second)
+                continue;
+
+            auto& en = inputMeterMap.entries[(size_t) n];
+            int count = 0;
+
+            for (int k = 0; k < std::min (w.count, 2); ++k)
+            {
+                const int d = chans->first + w.first + k;
+
+                if (active[d])
+                    en.ch[(size_t) count++].store (active.countNumberOfSetBits() - (active >> d).countNumberOfSetBits(),
+                                                   std::memory_order_relaxed);
+            }
+
+            if (count == 0)
+                continue;
+
+            en.trackId.store (id, std::memory_order_relaxed);
+            en.count.store (count, std::memory_order_relaxed);
+            ++n;
+        }
+
+        inputMeterMap.size.store (n, std::memory_order_release);
+    }
+
     juce::var inputStatusVar()
     {
         juce::Array<juce::var> out;
@@ -708,6 +812,11 @@ struct engine : private juce::Timer, private te::TransportControl::Listener
                         monitoring = true;
 
             obj->setProperty ("monitoring", monitoring);
+
+            if (w.kind == ENGINE_INPUT_AUDIO)
+                if (auto g = daw::coreaudio::inputGain (w.device.toStdString(), w.first, w.count))
+                    obj->setProperty ("gain", *g);   // absent: the device has no software gain
+
             out.add (juce::var (obj));
         }
 
@@ -1050,6 +1159,8 @@ struct engine : private juce::Timer, private te::TransportControl::Listener
     std::array<int64_t, ENGINE_MAX_TRACK_METERS> trackSlotIds {};
 
     std::unique_ptr<te::Edit> edit;
+    InputPeakTap inputTap;
+    InputMeterMap inputMeterMap;
     std::map<int64_t, te::EditItemID> trackIds;
     Clips clipState;
     TapPtr masterTap;
@@ -2075,6 +2186,70 @@ int engine_open_device (engine_t* e, const engine_device_setup_t* d)
         }
 
         daw::fx::rebuilt();   // a new device re-prepares every plugin
+        return ENGINE_OK;
+    });
+}
+
+int engine_get_input_meters (engine_t* e, engine_track_meter_t* out, int32_t max, int32_t* num)
+{
+    if (e == nullptr || num == nullptr || (max > 0 && out == nullptr))
+        return ENGINE_ERR_BAD_ARG;
+
+    // Take every channel once (tracks may share one), then hand them out.
+    std::array<float, InputPeakTap::maxChannels> peaks {};
+    const int nch = e->inputTap.numChannels.load (std::memory_order_relaxed);
+
+    for (int ch = 0; ch < nch; ++ch)
+        peaks[(size_t) ch] = e->inputTap.take (ch);
+
+    const int n = std::min (e->inputMeterMap.size.load (std::memory_order_acquire), max);
+    int count = 0;
+
+    for (int i = 0; i < n; ++i)
+    {
+        auto& en = e->inputMeterMap.entries[(size_t) i];
+        auto& m = out[count];
+        m = {};
+        m.track_id = en.trackId.load (std::memory_order_relaxed);
+        m.num_channels = juce::jlimit (0, ENGINE_MAX_TRACK_METER_CHANNELS, en.count.load (std::memory_order_relaxed));
+
+        for (int k = 0; k < m.num_channels; ++k)
+        {
+            const int ch = en.ch[(size_t) k].load (std::memory_order_relaxed);
+            const float g = ch >= 0 && ch < nch ? peaks[(size_t) ch] : 0.0f;
+            m.peak_db[k] = g > 0.0f ? juce::Decibels::gainToDecibels (g, -100.0f) : -100.0f;
+        }
+
+        ++count;
+    }
+
+    *num = count;
+    return ENGINE_OK;
+}
+
+int engine_set_track_input_gain (engine_t* e, int64_t track_id, float gain)
+{
+    if (! std::isfinite (gain))
+        return ENGINE_ERR_BAD_ARG;
+
+    return onMessageThread (e, [&]() -> int
+    {
+        auto it = e->wantedInputs.find (track_id);
+
+        if (it == e->wantedInputs.end() || it->second.kind != ENGINE_INPUT_AUDIO)
+        {
+            e->setError ("track has no audio input");
+            return ENGINE_ERR_BAD_ARG;
+        }
+
+        auto& w = it->second;
+
+        if (! daw::coreaudio::setInputGain (w.device.toStdString(), w.first, w.count, gain))
+        {
+            e->setError ((w.device + " has no input gain the daw can set").toStdString());
+            return ENGINE_ERR_BAD_ARG;
+        }
+
         return ENGINE_OK;
     });
 }

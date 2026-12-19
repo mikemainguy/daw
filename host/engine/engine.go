@@ -170,8 +170,12 @@ type Meters struct {
 	InputLatency     int // samples
 	// Tracks holds one post-fader meter per metered track, in no particular order.
 	Tracks []TrackMeter
+	// Inputs holds each audio-input track's input level, straight from the
+	// device (before effects, fader, arming or monitoring), in no particular order.
+	Inputs []TrackMeter
 
 	cbuf []C.engine_track_meter_t // reused across reads; no allocation per poll
+	ibuf []C.engine_track_meter_t
 }
 
 type TrackMeter struct {
@@ -613,6 +617,15 @@ type InputStatus struct {
 	State      string `json:"state"` // ready | pending | unavailable
 	Armed      bool   `json:"armed"`
 	Monitoring bool   `json:"monitoring"`
+	// Gain is the device's own input gain for this track's channels, 0..1; nil
+	// when the device has none the daw can set (dec-n5ev2dd).
+	Gain *float64 `json:"gain,omitempty"`
+}
+
+// SetTrackInputGain sets the device's own input gain for a track's audio input
+// channels (shared with every track on them).
+func (e *Engine) SetTrackInputGain(trackID int64, gain float64) error {
+	return e.err(C.engine_set_track_input_gain(e.h, C.int64_t(trackID), C.float(gain)))
 }
 
 // SetTrackInput sets (or with InputNone clears) a track's input. The engine
@@ -699,6 +712,20 @@ func (e *Engine) ReadMeters(m *Meters) error {
 	if m.cbuf == nil {
 		m.cbuf = make([]C.engine_track_meter_t, MaxTrackMeters)
 		m.Tracks = make([]TrackMeter, 0, MaxTrackMeters)
+		m.ibuf = make([]C.engine_track_meter_t, MaxTrackMeters)
+		m.Inputs = make([]TrackMeter, 0, MaxTrackMeters)
+	}
+	// Inputs first: they need no edit.
+	var ni C.int32_t
+	m.Inputs = m.Inputs[:0]
+	if C.engine_get_input_meters(e.h, &m.ibuf[0], C.int32_t(len(m.ibuf)), &ni) == C.ENGINE_OK {
+		for _, ct := range m.ibuf[:ni] {
+			tm := TrackMeter{ID: int64(ct.track_id), NumChannels: int(ct.num_channels)}
+			for ch := 0; ch < tm.NumChannels; ch++ {
+				tm.PeakDB[ch] = float32(ct.peak_db[ch])
+			}
+			m.Inputs = append(m.Inputs, tm)
+		}
 	}
 	var c C.engine_meters_t
 	var n C.int32_t

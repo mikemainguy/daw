@@ -1313,3 +1313,101 @@ func TestAUEffectWindow(t *testing.T) {
 	build() // the edit rebuilt (a project opened) with the window up
 	open(false)
 }
+
+// inputPeaks reads the input meters for a while and keeps each track's loudest.
+func inputPeaks(t *testing.T, window time.Duration) map[int64]float32 {
+	t.Helper()
+	var m Meters
+	out := map[int64]float32{}
+	for end := time.Now().Add(window); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		if err := eng.ReadMeters(&m); err != nil && err != ErrNoEdit && err != ErrBusy {
+			t.Fatal(err)
+		}
+		for _, im := range m.Inputs {
+			p := float32(-100)
+			for ch := 0; ch < im.NumChannels; ch++ {
+				p = max(p, im.PeakDB[ch])
+			}
+			if old, ok := out[im.ID]; !ok || p > old {
+				out[im.ID] = p
+			}
+		}
+	}
+	return out
+}
+
+func inputGain(t *testing.T, id int64) *float64 {
+	t.Helper()
+	st, err := eng.InputStatus()
+	must(t, err)
+	for _, s := range st {
+		if s.TrackID == id {
+			return s.Gain
+		}
+	}
+	return nil
+}
+
+// Acceptance (iss-3n5n0cg, dec-n5ev2dd): each audio-input track meters its own
+// device channels, unarmed and unmonitored, through the aggregate's channel
+// offsets; the device's own gain is reported and settable.
+func TestInputMetersAndGain(t *testing.T) {
+	before, err := eng.CurrentDevice()
+	must(t, err)
+	ins, err := eng.Inputs()
+	must(t, err)
+	var loop, other AudioInput
+	for _, a := range ins.Audio {
+		switch {
+		case strings.HasPrefix(a.Device, "BlackHole") && len(a.Channels) >= 4 && loop.Device == "":
+			loop = a
+		case !strings.HasPrefix(a.Device, "BlackHole") && other.Device == "":
+			other = a
+		}
+	}
+	if loop.Device == "" || other.Device == "" || before.Type != "CoreAudio" {
+		t.Skip("needs BlackHole (4+ channels) and another input device")
+	}
+	defer func() {
+		must(t, eng.OpenDevice(DeviceSetup{Type: before.Type, Input: before.Input, Output: before.Output, BufferSize: 128}))
+	}()
+	must(t, eng.OpenDevice(DeviceSetup{Type: "CoreAudio", Input: other.Device, ExtraInputs: []string{loop.Device},
+		Output: loop.Device, BufferSize: 128}))
+
+	tone := writeTone(t, "tone.wav", 4, 440, 0.5)
+	must(t, eng.BuildEdit(EditDesc{TempoBPM: 120, TimeSigNum: 4, TimeSigDen: 4, MasterGainDB: 0,
+		Tracks: []TrackDesc{{ID: 1}, {ID: 2}, {ID: 3}},
+		Clips:  []ClipDesc{{ID: 10, TrackID: 3, Path: tone, LengthSec: 4}}}))
+	must(t, eng.SetTrackInput(1, InputDesc{Kind: InputAudio, Device: loop.Device, FirstChannel: 0, NumChannels: 1, Monitor: MonitorOff}))
+	must(t, eng.SetTrackInput(2, InputDesc{Kind: InputAudio, Device: loop.Device, FirstChannel: 3, NumChannels: 1, Monitor: MonitorOff}))
+	waitInput(t, 1, "ready", 3*time.Second)
+	waitInput(t, 2, "ready", 3*time.Second)
+	must(t, eng.SetLoopRange(0, 4))
+	must(t, eng.SetLooping(true))
+	must(t, eng.Play())
+	defer eng.Stop()
+
+	time.Sleep(300 * time.Millisecond)
+	full := inputPeaks(t, 500*time.Millisecond)
+	t.Logf("input meters: track 1 (%s in 1) %.1f dB, track 2 (in 4) %.1f dB", loop.Device, full[1], full[2])
+	if full[1] < -12 || full[2] > -60 {
+		t.Fatal("track 1 should see the tone (about -6 dB) and track 2 silence")
+	}
+
+	g := inputGain(t, 1)
+	if g == nil {
+		t.Skipf("%s reports no input gain", loop.Device)
+	}
+	orig := *g
+	defer eng.SetTrackInputGain(1, orig) // leave the user's device as it was
+	must(t, eng.SetTrackInputGain(1, 0.5))
+	if g := inputGain(t, 1); g == nil || math.Abs(*g-0.5) > 0.01 {
+		t.Fatalf("gain after setting 0.5: %v", g)
+	}
+	// BlackHole takes the setting but does not apply it to its (virtual) signal,
+	// so whether the level follows needs a real device: checked by hand.
+	t.Logf("device gain %.2f -> 0.50 set and read back", orig)
+	if err := eng.SetTrackInputGain(3, 0.5); err == nil {
+		t.Fatal("a track with no input took a gain")
+	}
+}

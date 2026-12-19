@@ -157,6 +157,8 @@ export type InputStatus = {
   state: "ready" | "pending" | "unavailable";
   armed: boolean;
   monitoring: boolean;
+  /** the device's own input gain for this track's channels, 0..1; absent when it has none */
+  gain?: number;
 };
 
 export type Status = {
@@ -228,6 +230,8 @@ export type Command =
   | ({ type: "setTrackEffects"; trackId: number; effects: Effect[] } & Gesture)
   /** opens a plugin effect's own window on the daw's Mac */
   | { type: "openEffectWindow"; effectId: number }
+  /** the device's own input gain for the track's channels (not undoable, not saved) */
+  | { type: "setInputGain"; trackId: number; inputGain: number }
   | ({
       type: "setTrack";
       trackId: number;
@@ -275,9 +279,11 @@ export type MeterFrame = {
   peakDb: Float32Array;
   /** in no particular order; match by trackId */
   tracks: TrackMeter[];
+  /** each audio-input track's input level, straight from the device (also with no edit) */
+  inputs: TrackMeter[];
 };
 
-const METER_VERSION = 2;
+const METER_VERSION = 3;
 const METER_HEADER = 32;
 const TRACK_RECORD = 20;
 
@@ -288,17 +294,26 @@ export function decodeMeterFrame(buf: ArrayBuffer): MeterFrame | null {
   const n = v.getUint8(2);
   const peakDb = new Float32Array(n);
   for (let i = 0; i < n; i++) peakDb[i] = v.getFloat32(METER_HEADER + 4 * i, true);
-  const tracksAt = METER_HEADER + 4 * n;
-  const nt = buf.byteLength >= tracksAt + 4 ? v.getUint16(tracksAt, true) : 0;
-  if (buf.byteLength < tracksAt + 4 + TRACK_RECORD * nt) return null;
-  const tracks: TrackMeter[] = [];
-  for (let i = 0; i < nt; i++) {
-    const r = tracksAt + 4 + TRACK_RECORD * i;
-    const nch = Math.min(2, v.getUint8(r + 8));
-    const pk = new Float32Array(nch);
-    for (let ch = 0; ch < nch; ch++) pk[ch] = v.getFloat32(r + 12 + 4 * ch, true);
-    tracks.push({ trackId: v.getFloat64(r, true), peakDb: pk });
-  }
+  // u16 count, u16 reserved, then 20-byte records; returns them and where the section ends
+  const section = (at: number): [TrackMeter[], number] | null => {
+    if (buf.byteLength < at + 4) return null;
+    const count = v.getUint16(at, true);
+    if (buf.byteLength < at + 4 + TRACK_RECORD * count) return null;
+    const out: TrackMeter[] = [];
+    for (let i = 0; i < count; i++) {
+      const r = at + 4 + TRACK_RECORD * i;
+      const nch = Math.min(2, v.getUint8(r + 8));
+      const pk = new Float32Array(nch);
+      for (let ch = 0; ch < nch; ch++) pk[ch] = v.getFloat32(r + 12 + 4 * ch, true);
+      out.push({ trackId: v.getFloat64(r, true), peakDb: pk });
+    }
+    return [out, at + 4 + TRACK_RECORD * count];
+  };
+  const t = section(METER_HEADER + 4 * n);
+  const ins = t && section(t[1]);
+  if (!t || !ins) return null;
+  const [tracks] = t;
+  const [inputs] = ins;
   return {
     playing: (flags & 1) !== 0,
     hasEdit: (flags & 2) !== 0,
@@ -309,6 +324,7 @@ export function decodeMeterFrame(buf: ArrayBuffer): MeterFrame | null {
     cpu: v.getFloat32(28, true),
     peakDb,
     tracks,
+    inputs,
   };
 }
 

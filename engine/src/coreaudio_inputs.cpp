@@ -249,4 +249,84 @@ int InputAggregate::channelsOf (const std::string& member) const
     auto it = std::find (names.begin(), names.end(), member);
     return it == names.end() ? 0 : counts[(size_t) (it - names.begin())];
 }
+
+namespace
+{
+AudioObjectPropertyAddress volumeAddress (UInt32 element)
+{
+    return { kAudioDevicePropertyVolumeScalar, kAudioDevicePropertyScopeInput, element };
+}
+
+bool settableVolume (AudioObjectID dev, UInt32 element)
+{
+    auto a = volumeAddress (element);
+    Boolean settable = false;
+    return AudioObjectHasProperty (dev, &a)
+        && AudioObjectIsPropertySettable (dev, &a, &settable) == noErr && settable;
+}
+
+// The volume elements that control channels [first, first + count).
+std::vector<UInt32> gainElements (AudioObjectID dev, int first, int count)
+{
+    std::vector<UInt32> els;
+
+    for (int c = first; c < first + count; ++c)
+        if (settableVolume (dev, (UInt32) c + 1))   // channel elements are 1-based
+            els.push_back ((UInt32) c + 1);
+
+    if ((int) els.size() == count && count > 0)
+        return els;
+
+    if (settableVolume (dev, kAudioObjectPropertyElementMain))
+        return { kAudioObjectPropertyElementMain };
+
+    return {};
+}
+} // namespace
+
+std::optional<float> inputGain (const std::string& device, int first, int count)
+{
+    const auto dev = findDevice (device);
+    const auto els = dev != 0 ? gainElements (dev, first, count) : std::vector<UInt32>();
+
+    if (els.empty())
+        return std::nullopt;
+
+    float sum = 0;
+
+    for (auto el : els)
+    {
+        auto a = volumeAddress (el);
+        Float32 v = 0;
+        UInt32 size = sizeof (v);
+
+        if (AudioObjectGetPropertyData (dev, &a, 0, nullptr, &size, &v) != noErr)
+            return std::nullopt;
+
+        sum += v;
+    }
+
+    return sum / (float) els.size();
+}
+
+bool setInputGain (const std::string& device, int first, int count, float value)
+{
+    const auto dev = findDevice (device);
+    const auto els = dev != 0 ? gainElements (dev, first, count) : std::vector<UInt32>();
+
+    if (els.empty())
+        return false;
+
+    Float32 v = std::clamp (value, 0.0f, 1.0f);
+
+    for (auto el : els)
+    {
+        auto a = volumeAddress (el);
+
+        if (AudioObjectSetPropertyData (dev, &a, 0, nullptr, sizeof (v), &v) != noErr)
+            return false;
+    }
+
+    return true;
+}
 } // namespace daw::coreaudio

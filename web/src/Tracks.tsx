@@ -34,15 +34,17 @@ export function Tracks({ project }: { project: Project }) {
   const lanesRef = useRef<HTMLDivElement>(null);
   const headRef = useRef<HTMLCanvasElement>(null);
   const meterRefs = useRef(new Map<number, HTMLCanvasElement>());
+  const inputMeterRefs = useRef(new Map<number, HTMLCanvasElement>());
   const span = Math.max(10, projectLength(project) * 1.05);
   const [fxTrack, setFxTrack] = useState<number | null>(null);
   const fxTypes = useEffectTypes();
   const fxOpen = project.tracks.find((t) => t.id === fxTrack);
 
-  // One rAF loop paints the playhead and every track meter.
+  // One rAF loop paints the playhead, every track meter and every input meter.
   useEffect(() => {
     let raf = 0;
-    const shown = new Map<number, number>();
+    const shown = new Map<string, number>();
+    const clippedAt = new Map<number, number>(); // input meters: when they last hit 0 dBFS
     let last = performance.now();
     const draw = (now: number) => {
       raf = requestAnimationFrame(draw);
@@ -68,27 +70,45 @@ export function Tracks({ project }: { project: Project }) {
         }
       }
 
-      const peaks = new Map<number, number>();
-      for (const tm of f?.tracks ?? [])
-        peaks.set(tm.trackId, Math.max(-100, ...tm.peakDb));
-      for (const [id, c] of meterRefs.current) {
-        const w = Math.round(c.clientWidth * dpr),
-          h = Math.round(c.clientHeight * dpr);
-        if (c.width !== w || c.height !== h) {
-          c.width = w;
-          c.height = h;
+      const paint = (
+        kind: string,
+        refs: Map<number, HTMLCanvasElement>,
+        meters: { trackId: number; peakDb: Float32Array }[],
+      ) => {
+        const peaks = new Map<number, number>();
+        for (const tm of meters)
+          peaks.set(tm.trackId, Math.max(-100, ...tm.peakDb));
+        for (const [id, c] of refs) {
+          const w = Math.round(c.clientWidth * dpr),
+            h = Math.round(c.clientHeight * dpr);
+          if (c.width !== w || c.height !== h) {
+            c.width = w;
+            c.height = h;
+          }
+          // Instant attack, 24 dB/s release.
+          const target = peaks.get(id) ?? -100;
+          const key = kind + id;
+          const prev = shown.get(key) ?? -100;
+          const db = target >= prev ? target : Math.max(target, prev - 24 * dt);
+          shown.set(key, db);
+          const t = Math.max(0, Math.min(1, (db - MIN_DB) / -MIN_DB));
+          const g = c.getContext("2d")!;
+          g.clearRect(0, 0, w, h);
+          g.fillStyle = db > -0.1 ? METER_CLIP : db > -12 ? METER_HI : METER_LO;
+          g.fillRect(0, 0, Math.round(t * w), h);
+          if (kind === "i") {
+            // An input that reached full scale clipped in the device: hold a red
+            // mark for 2 s so it is seen.
+            if (target > -0.5) clippedAt.set(id, now);
+            if (now - (clippedAt.get(id) ?? -1e9) < 2000) {
+              g.fillStyle = METER_CLIP;
+              g.fillRect(w - Math.round(4 * dpr), 0, Math.round(4 * dpr), h);
+            }
+          }
         }
-        // Instant attack, 24 dB/s release.
-        const target = peaks.get(id) ?? -100;
-        const prev = shown.get(id) ?? -100;
-        const db = target >= prev ? target : Math.max(target, prev - 24 * dt);
-        shown.set(id, db);
-        const t = Math.max(0, Math.min(1, (db - MIN_DB) / -MIN_DB));
-        const g = c.getContext("2d")!;
-        g.clearRect(0, 0, w, h);
-        g.fillStyle = db > -0.1 ? METER_CLIP : db > -12 ? METER_HI : METER_LO;
-        g.fillRect(0, 0, Math.round(t * w), h);
-      }
+      };
+      paint("t", meterRefs.current, f?.tracks ?? []);
+      paint("i", inputMeterRefs.current, f?.inputs ?? []);
       if (f) session.notePainted(f);
     };
     raf = requestAnimationFrame(draw);
@@ -118,6 +138,13 @@ export function Tracks({ project }: { project: Project }) {
               </div>
               <InputPicker track={t} />
             </div>
+            <InputLevel
+              track={t}
+              meterRef={(el) => {
+                if (el) inputMeterRefs.current.set(t.id, el);
+                else inputMeterRefs.current.delete(t.id);
+              }}
+            />
             <div className="row">
               <button
                 className={`ms ${t.mute ? "on mute" : ""}`}
@@ -275,6 +302,59 @@ function InputPicker({ track }: { track: Track }) {
 }
 
 /** Arms the track for recording; amber when its input is not ready. */
+/** The input meter (straight from the device, before anything else) and the
+ *  device's own gain (dec-n5ev2dd), for a track with an audio input. */
+function InputLevel({
+  track,
+  meterRef,
+}: {
+  track: Track;
+  meterRef: (el: HTMLCanvasElement | null) => void;
+}) {
+  const [dragging, setDragging] = useState<number | null>(null);
+  if (track.input?.kind !== "audio") return <div className="row inrow" />;
+  const st = session.status?.inputStatus.find((s) => s.trackId === track.id);
+  const gain = dragging ?? st?.gain;
+  const set = (v: number) => {
+    setDragging(v);
+    session.send({ type: "setInputGain", trackId: track.id, inputGain: v });
+  };
+  return (
+    <div className="row inrow">
+      <span className="inlabel" title="Input level, straight from the device">
+        In
+      </span>
+      <canvas
+        className="tmeter imeter"
+        ref={meterRef}
+        title="Input level (red mark: the input clipped; turn the gain down)"
+      />
+      {gain === undefined ? (
+        <span
+          className="nogain"
+          title={`${track.input.device} has no input gain the daw can set; use the device's own knob`}
+        >
+          no gain
+        </span>
+      ) : (
+        <input
+          type="range"
+          className="ingain"
+          min={0}
+          max={1}
+          step={0.01}
+          value={gain}
+          title={`${track.input.device} input gain ${Math.round(gain * 100)}% (the device's own; shared by tracks on the same input)`}
+          onChange={(e) => set(Number(e.target.value))}
+          onPointerUp={() => setDragging(null)}
+          onKeyUp={() => setDragging(null)}
+          onBlur={() => setDragging(null)}
+        />
+      )}
+    </div>
+  );
+}
+
 function ArmButton({ track }: { track: Track }) {
   const armed = session.info?.armed.includes(track.id) ?? false;
   const st = session.status?.inputStatus.find((s) => s.trackId === track.id);

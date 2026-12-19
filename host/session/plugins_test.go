@@ -121,3 +121,25 @@ func TestEffectWindow(t *testing.T) {
 		t.Fatal("the removed effect's window stayed open")
 	}
 }
+
+// TestInputGain (dec-n5ev2dd): the device gain is set through the session, any
+// time (also mid-take), clamped, and is not an edit.
+func TestInputGain(t *testing.T) {
+	s, f, _ := newSession(t)
+	tr := apply(t, s, Command{Type: "addTrack"}).TrackID
+	if _, err := s.Apply(Command{Type: "setInputGain", TrackID: tr, InputGain: ptr(0.5)}); err == nil {
+		t.Fatal("a track with no input took a gain")
+	}
+	mic := project.Input{Kind: project.InputAudio, Device: "Yeti", Channels: 1}
+	apply(t, s, Command{Type: "setTrackInput", TrackID: tr, Input: &mic})
+	undo := s.info.UndoLabel
+	apply(t, s, Command{Type: "setInputGain", TrackID: tr, InputGain: ptr(1.7)})
+	if f.InputGains[tr] != 1 || s.info.UndoLabel != undo {
+		t.Fatalf("gain %v, undo %q: want clamped to 1 and no edit", f.InputGains[tr], s.info.UndoLabel)
+	}
+	apply(t, s, Command{Type: "record"})
+	apply(t, s, Command{Type: "setInputGain", TrackID: tr, InputGain: ptr(0.3)})
+	if f.InputGains[tr] != 0.3 {
+		t.Fatal("gain not set during a take")
+	}
+}

@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -57,6 +58,7 @@ type Engine interface {
 	SetPlugins(descs []string) error
 	EffectStates() (map[int64]string, error)
 	OpenEffectWindow(effectID int64) error
+	SetTrackInputGain(trackID int64, gain float64) error
 	EffectWindowValues() (map[int64]map[string]float64, error)
 }
 
@@ -275,6 +277,7 @@ var whileRecording = map[string]bool{
 	"record": true, "saveProject": true, "setTrack": true, "setMaster": true, "renameProject": true,
 	"setTrackEffects":  true, // values and bypass only; see setTrackEffects
 	"openEffectWindow": true,
+	"setInputGain":     true, // riding the level mid-take is the point
 }
 
 // Apply runs one command. Edits that fail change nothing.
@@ -310,6 +313,13 @@ func (s *Session) Apply(c Command) (Result, error) {
 		return Result{}, s.arm(c.TrackID, c.On)
 	case "openEffectWindow":
 		return Result{}, s.eng.OpenEffectWindow(c.EffectID)
+	case "setInputGain":
+		// The device's own gain (dec-n5ev2dd): device state, not an edit, so
+		// not undoable and not saved; clients see it in the input status.
+		if c.InputGain == nil || math.IsNaN(*c.InputGain) {
+			return Result{}, fmt.Errorf("setInputGain: inputGain 0..1 required")
+		}
+		return Result{}, s.eng.SetTrackInputGain(c.TrackID, max(0, min(1, *c.InputGain)))
 	case "undo":
 		return Result{}, s.travel(&s.undo, &s.redo, "undo")
 	case "redo":
