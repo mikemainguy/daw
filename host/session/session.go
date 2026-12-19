@@ -48,6 +48,9 @@ type Engine interface {
 	AudioFileInfo(path string) (engine.AudioInfo, error)
 	SetTrackInput(trackID int64, d engine.InputDesc) error
 	SetTrackArmed(trackID int64, armed bool) error
+	SetRecordFolder(dir string) error
+	Record() error
+	PollRecording() (engine.RecordState, error)
 }
 
 // Info is the session-level state clients show besides the project itself.
@@ -65,6 +68,10 @@ type Info struct {
 	// Armed lists the tracks armed to record, in track order. Arming is session
 	// state: not an edit, not saved, and cleared when a track loses its input.
 	Armed []int64 `json:"armed"`
+	// Recording is true from the record command until the pass's takes are clips.
+	Recording bool `json:"recording"`
+	// RecordError says why the last pass went wrong; cleared by the next one.
+	RecordError string `json:"recordError,omitempty"`
 }
 
 // maxHistory bounds the undo stack; models share nothing, so each step costs a
@@ -106,6 +113,12 @@ type Session struct {
 	// appliedBuiltIn what the engine's inputs were last sent with.
 	builtInOutput  atomic.Bool
 	appliedBuiltIn bool
+
+	// recording mirrors info.Recording for the watcher, which polls without the
+	// lock; takes collects a pass's takes until it is over.
+	recording atomic.Bool
+	takes     []engine.Take
+	recordDir string
 
 	undo, redo []step
 	gesture    string           // gesture of the last edit; equal ones coalesce
@@ -180,11 +193,25 @@ type Result struct {
 // ErrUnknownCommand is returned for a command type the session does not handle.
 var ErrUnknownCommand = errors.New("unknown command")
 
+// ErrRecording refuses a command that would disturb a record pass.
+var ErrRecording = errors.New("not while recording")
+
+// whileRecording lists what may change during a record pass: nothing that
+// rebuilds the engine's graph, moves the timeline or changes inputs.
+var whileRecording = map[string]bool{
+	"record": true, "saveProject": true, "setTrack": true, "setMaster": true, "renameProject": true,
+}
+
 // Apply runs one command. Edits that fail change nothing.
 func (s *Session) Apply(c Command) (Result, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.info.Recording && !whileRecording[c.Type] {
+		return Result{}, fmt.Errorf("%s: %w", c.Type, ErrRecording)
+	}
 	switch c.Type {
+	case "record":
+		return Result{}, s.record()
 	case "newProject":
 		name := "Untitled"
 		if c.Name != nil && strings.TrimSpace(*c.Name) != "" {
@@ -648,5 +675,6 @@ func clipDesc(c *project.Clip, trackID int64, dir string) engine.ClipDesc {
 	return engine.ClipDesc{
 		ID: c.ID, TrackID: trackID, Path: project.SourcePath(dir, c.Source),
 		StartSec: c.Start, OffsetSec: c.Offset, LengthSec: c.Length, GainDB: float32(c.GainDB),
+		Layer: c.Layer,
 	}
 }

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { fetchPeaks, type Clip, type Peaks, type Project } from "./protocol";
+import { fetchPeaks, type Clip, type Input, type Peaks, type Project, type Track } from "./protocol";
 import { session } from "./session";
 
 // Interim multitrack view: one row per track (header with mute/solo and a live
@@ -92,8 +92,11 @@ export function Tracks({ project }: { project: Project }) {
       <div className="heads">
         {project.tracks.map((t) => (
           <div key={t.id} className="head">
-            <div className="name" title={t.name}>
-              {t.name}
+            <div className="row">
+              <div className="name" title={t.name}>
+                {t.name}
+              </div>
+              <InputPicker track={t} />
             </div>
             <div className="row">
               <button
@@ -108,6 +111,7 @@ export function Tracks({ project }: { project: Project }) {
               >
                 S
               </button>
+              <ArmButton track={t} />
               <canvas
                 className="tmeter"
                 ref={(el) => {
@@ -125,7 +129,7 @@ export function Tracks({ project }: { project: Project }) {
       <div className="lanes" ref={lanesRef} onMouseDown={seek}>
         {project.tracks.map((t) => (
           <div key={t.id} className="lane">
-            {t.clips.map((c) => (
+            {stacked(t.clips).map((c) => (
               <ClipView key={c.id} clip={c} span={span} />
             ))}
           </div>
@@ -133,6 +137,77 @@ export function Tracks({ project }: { project: Project }) {
         <canvas className="playhead" ref={headRef} />
       </div>
     </div>
+  );
+}
+
+/** Clips bottom to top, so the one that is heard is drawn over the others. */
+const stacked = (clips: Clip[]) =>
+  clips.slice().sort((a, b) => (a.layer ?? 0) - (b.layer ?? 0) || a.id - b.id);
+
+const inputKey = (i?: Input) =>
+  !i ? "" : i.kind === "midi" ? `m:${i.device}` : `a:${i.channel ?? 0}:${i.channels ?? 1}`;
+
+/** Chooses what the track records from, among the open input's channels and MIDI inputs. */
+function InputPicker({ track }: { track: Track }) {
+  const inputs = session.status?.inputs;
+  const dev = inputs?.audio.device ?? "";
+  const chans = inputs?.audio.channels ?? [];
+  const opts: { key: string; label: string; input: Input }[] = [];
+  chans.forEach((name, i) =>
+    opts.push({ key: `a:${i}:1`, label: `${i + 1}: ${name}`, input: { kind: "audio", device: dev, channel: i, channels: 1 } }),
+  );
+  for (let i = 0; i + 1 < chans.length; i += 2)
+    opts.push({ key: `a:${i}:2`, label: `${i + 1}+${i + 2} stereo`, input: { kind: "audio", device: dev, channel: i, channels: 2 } });
+  for (const m of inputs?.midi ?? []) opts.push({ key: `m:${m}`, label: `MIDI: ${m}`, input: { kind: "midi", device: m } });
+
+  const cur = track.input;
+  const key = inputKey(cur);
+  // An input on another (absent) device stays listed so it is not silently changed.
+  const foreign = cur && (cur.kind === "midi" ? !inputs?.midi?.includes(cur.device) : cur.device !== dev);
+  return (
+    <select
+      className="input"
+      value={foreign ? "x" : key}
+      disabled={session.info?.recording}
+      onChange={(e) => {
+        if (e.target.value === "x") return;
+        const o = opts.find((o) => o.key === e.target.value);
+        const input = o ? { ...o.input, monitor: cur?.monitor } : undefined;
+        session.send({ type: "setTrackInput", trackId: track.id, input });
+      }}
+    >
+      <option value="">No input</option>
+      {foreign && <option value="x">{cur.kind === "midi" ? `MIDI: ${cur.device}` : `${cur.device} (not open)`}</option>}
+      {opts.map((o) => (
+        <option key={o.key} value={o.key}>
+          {o.label}
+        </option>
+      ))}
+    </select>
+  );
+}
+
+/** Arms the track for recording; amber when its input is not ready. */
+function ArmButton({ track }: { track: Track }) {
+  const armed = session.info?.armed.includes(track.id) ?? false;
+  const st = session.status?.inputStatus.find((s) => s.trackId === track.id);
+  const notReady = track.input && st && st.state !== "ready";
+  const title = !track.input
+    ? "Choose an input to arm"
+    : notReady
+      ? `Input ${st.state}`
+      : armed
+        ? "Disarm"
+        : "Arm for recording";
+  return (
+    <button
+      className={`ms arm ${armed ? "on" : ""} ${notReady ? "warn" : ""}`}
+      disabled={!track.input || session.info?.recording}
+      title={title}
+      onClick={() => session.send({ type: "armTrack", trackId: track.id, on: !armed })}
+    >
+      ●
+    </button>
   );
 }
 

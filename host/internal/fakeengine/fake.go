@@ -5,7 +5,9 @@ package fakeengine
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 
@@ -35,12 +37,23 @@ type Engine struct {
 	opens     int
 	Playing   bool
 	Pos       float64
+	Looping   bool
+
+	// Recording: Record starts a pass, Stop writes a RecordMs-long take per armed
+	// audio track into the folder, and the next PollRecording hands them over.
+	RecordMs     uint32
+	recordFolder string
+	recording    bool
+	recordStart  float64
+	takes        []engine.Take
+	takeSeq      int
+	interrupted  bool
 }
 
 // New returns an empty fake engine.
 func New() *Engine {
 	return &Engine{Tracks: map[int64]engine.TrackDesc{}, Clips: map[int64]engine.ClipDesc{},
-		Inputs: map[int64]engine.InputDesc{}, Armed: map[int64]bool{}}
+		Inputs: map[int64]engine.InputDesc{}, Armed: map[int64]bool{}, RecordMs: 500}
 }
 
 // ErrRefused is what a method named in FailOn returns.
@@ -198,7 +211,12 @@ func (f *Engine) SetLoopRange(a, b float64) error {
 	f.Loop = [2]float64{a, b}
 	return nil
 }
-func (f *Engine) SetLooping(bool) error { return nil }
+func (f *Engine) SetLooping(on bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.Looping = on
+	return nil
+}
 func (f *Engine) AudioFileInfo(path string) (engine.AudioInfo, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -223,7 +241,65 @@ func (f *Engine) Stop() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.Playing = false
+	if f.recording {
+		f.recording = false
+		for _, id := range f.Order {
+			if in, ok := f.Inputs[id]; !ok || !f.Armed[id] || in.Kind != engine.InputAudio {
+				continue
+			}
+			f.takeSeq++
+			path := filepath.Join(f.recordFolder, fmt.Sprintf("take-%d-t%d.wav", f.takeSeq, id))
+			if err := WriteAudio(path, f.RecordMs); err != nil {
+				return err
+			}
+			f.takes = append(f.takes, engine.Take{TrackID: id, Path: path, Start: f.recordStart, Length: float64(f.RecordMs) / 1000})
+		}
+	}
 	return f.call("Stop")
+}
+
+func (f *Engine) SetRecordFolder(dir string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.recordFolder = dir
+	return f.call("SetRecordFolder")
+}
+
+func (f *Engine) Record() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.call("Record"); err != nil {
+		return err
+	}
+	if f.recording {
+		return nil
+	}
+	armed := false
+	for id, in := range f.Inputs {
+		armed = armed || f.Armed[id] && in.Kind == engine.InputAudio
+	}
+	if f.recordFolder == "" || !armed {
+		return engine.ErrBadArg
+	}
+	f.recording, f.Playing, f.Looping, f.recordStart = true, true, false, f.Pos
+	return nil
+}
+
+func (f *Engine) PollRecording() (engine.RecordState, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	st := engine.RecordState{Recording: f.recording, Interrupted: f.interrupted, Takes: f.takes}
+	f.takes, f.interrupted = nil, false
+	return st, nil
+}
+
+// InterruptRecording ends a pass the way a vanished device does: no takes.
+func (f *Engine) InterruptRecording() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.recording {
+		f.recording, f.Playing, f.interrupted = false, false, true
+	}
 }
 func (f *Engine) SetPosition(sec float64) error {
 	f.mu.Lock()

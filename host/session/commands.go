@@ -129,6 +129,7 @@ var edits = map[string]editFunc{
 			return Result{}, err
 		}
 		cl := project.Clip{ID: p.NewID(), Source: c.Source, Name: stem(c.Source)}
+		cl.Layer = cl.ID // newest on top
 		set(&cl.Name, c.Name)
 		set(&cl.Start, c.Start)
 		set(&cl.Offset, c.Offset)
@@ -139,12 +140,15 @@ var edits = map[string]editFunc{
 		return Result{ClipID: cl.ID}, nil
 	},
 	// setClip {clipId, trackId?, start?, offset?, length?, gainDb?, name?}
-	// A trackId moves the clip to that track.
+	// A trackId moves the clip to that track. A move (to another track, or in
+	// time with the same offset, unlike a left trim) raises it above the clips there.
 	"setClip": func(_ *Session, p *project.Project, c Command) (Result, error) {
 		cl, from := p.Clip(c.ClipID)
 		if cl == nil {
 			return Result{}, fmt.Errorf("no clip %d", c.ClipID)
 		}
+		moved := c.TrackID != 0 && c.TrackID != from.ID ||
+			c.Start != nil && *c.Start != cl.Start && (c.Offset == nil || *c.Offset == cl.Offset)
 		set(&cl.Name, c.Name)
 		set(&cl.Start, c.Start)
 		set(&cl.Offset, c.Offset)
@@ -155,9 +159,13 @@ var edits = map[string]editFunc{
 			if to == nil {
 				return Result{}, errNoTrack(c.TrackID)
 			}
-			moved := *cl
+			mc := *cl
 			removeClip(from, cl.ID)
-			to.Clips = append(to.Clips, moved)
+			to.Clips = append(to.Clips, mc)
+			cl, from = &to.Clips[len(to.Clips)-1], to
+		}
+		if moved {
+			raise(p, from, cl)
 		}
 		return Result{}, nil
 	},
@@ -224,11 +232,22 @@ var edits = map[string]editFunc{
 			r.TrackID = nt.ID
 		}
 		cl := project.Clip{ID: p.NewID(), Name: stem(source), Source: source, Length: info.LengthSec}
+		cl.Layer = cl.ID
 		set(&cl.Start, c.Start)
 		t.Clips = append(t.Clips, cl)
 		r.ClipID = cl.ID
 		return r, nil
 	},
+}
+
+// raise puts cl (on track t) above every other clip on t, unless it already is.
+func raise(p *project.Project, t *project.Track, cl *project.Clip) {
+	for _, o := range t.Clips {
+		if o.ID != cl.ID && (o.Layer > cl.Layer || o.Layer == cl.Layer && o.ID > cl.ID) {
+			cl.Layer = p.NewID()
+			return
+		}
+	}
 }
 
 func set[T any](dst *T, v *T) {

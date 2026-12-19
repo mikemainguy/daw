@@ -146,6 +146,10 @@ type Clip struct {
 	Offset float64 `json:"offset"`
 	Length float64 `json:"length"`
 	GainDB float64 `json:"gainDb"`
+	// Layer stacks overlapping clips on a track: where they overlap, only the
+	// highest (Layer, ID) is heard. New clips get their own ID, so the newest is
+	// on top; moving a clip raises it above the others.
+	Layer int64 `json:"layer,omitempty"`
 }
 
 // New returns an empty project with defaults.
@@ -314,6 +318,9 @@ func (p *Project) Validate() error {
 			}
 			if !inRange(c.GainDB, MinGainDB, MaxClipGDB) {
 				bad("%s gain %v dB out of range", cw, c.GainDB)
+			}
+			if c.Layer < 0 || c.Layer >= p.NextID {
+				bad("%s layer %d is not in [0, nextId)", cw, c.Layer)
 			}
 			if err := CheckSource(c.Source); err != nil {
 				bad("%s: %v", cw, err)

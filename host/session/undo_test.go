@@ -189,6 +189,7 @@ func TestRandomEditsWithUndo(t *testing.T) {
 	past := []*project.Project{s.saved, s.model} // reference: index cur is the model
 	cur := 1
 	rng := rand.New(rand.NewPCG(3, 4))
+	passes := 0
 	pick := func(ids []int64) int64 {
 		if len(ids) == 0 {
 			return 0
@@ -203,7 +204,7 @@ func TestRandomEditsWithUndo(t *testing.T) {
 		}
 		slices.Sort(clips)
 		var cmd Command
-		switch rng.IntN(10) {
+		switch rng.IntN(11) {
 		case 0, 1:
 			cmd = Command{Type: "undo"}
 		case 2:
@@ -229,6 +230,8 @@ func TestRandomEditsWithUndo(t *testing.T) {
 			cmd = Command{Type: "setTrackInput", TrackID: pick(tracks), Input: in}
 		case 9:
 			cmd = Command{Type: "armTrack", TrackID: pick(tracks), On: rng.IntN(3) > 0}
+		case 10:
+			cmd = Command{Type: "record"} // a whole pass: record, stop, takes become clips
 		}
 		before := s.model
 		_, err := s.Apply(cmd)
@@ -239,6 +242,19 @@ func TestRandomEditsWithUndo(t *testing.T) {
 			}
 			if err == nil {
 				cur--
+			}
+		case cmd.Type == "record":
+			if err == nil {
+				must(t, f.Stop())
+				must(t, s.pollRecording())
+				if s.info.Recording {
+					t.Fatalf("step %d: still recording after the pass", i)
+				}
+				if s.model != before {
+					past = append(past[:cur+1], s.model.Clone())
+					cur++
+					passes++
+				}
 			}
 		case cmd.Type == "armTrack":
 			if tr, _ := s.model.Track(cmd.TrackID); err == nil && cmd.On && (tr == nil || tr.Input == nil) {
@@ -263,6 +279,10 @@ func TestRandomEditsWithUndo(t *testing.T) {
 	if c.resyncs != 0 {
 		t.Fatalf("%d resyncs", c.resyncs)
 	}
+	if passes == 0 {
+		t.Fatal("no record pass produced takes")
+	}
+	t.Logf("%d record passes with takes", passes)
 }
 
 func TestProjectAudioOverride(t *testing.T) {

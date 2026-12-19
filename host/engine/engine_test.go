@@ -266,14 +266,14 @@ func TestMovedClipPlaysAtNewTime(t *testing.T) {
 	check("clip at 2 s, during it", 2.2, 2.8, true)
 
 	// Move it earlier, and onto the other track.
-	must(t, eng.SetClip(ClipDesc{ID: 10, TrackID: 2, StartSec: 0.5, LengthSec: 1}))
+	must(t, eng.SetClip(ClipDesc{ID: 10, TrackID: 2, StartSec: 0.5, LengthSec: 1, Layer: 20})) // a move brings it to the top
 	time.Sleep(200 * time.Millisecond)
 	s = playFromZero()
 	check("clip moved to 0.5 s, during it", 0.7, 1.3, true)
 	check("clip moved to 0.5 s, after it", 1.7, 2.9, false)
 
 	// Trim: keep only the last half of the source, starting at 2 s.
-	must(t, eng.SetClip(ClipDesc{ID: 10, TrackID: 2, StartSec: 2, OffsetSec: 0.5, LengthSec: 0.5}))
+	must(t, eng.SetClip(ClipDesc{ID: 10, TrackID: 2, StartSec: 2, OffsetSec: 0.5, LengthSec: 0.5, Layer: 20}))
 	time.Sleep(200 * time.Millisecond)
 	s = playFromZero()
 	check("trimmed clip, before it", 0.2, 1.8, false)
@@ -566,4 +566,192 @@ func TestTrackInputs(t *testing.T) {
 	if xr := xruns(t); xr > 0 {
 		t.Logf("xruns so far: %d", xr)
 	}
+}
+
+// wavBits reads the bits per sample from a WAV file's fmt chunk.
+func wavBits(t *testing.T, path string) int {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	must(t, err)
+	for i := 12; i+8 <= len(b); {
+		id, n := string(b[i:i+4]), int(binary.LittleEndian.Uint32(b[i+4:]))
+		if id == "fmt " && i+8+16 <= len(b) {
+			return int(binary.LittleEndian.Uint16(b[i+8+14:]))
+		}
+		i += 8 + n + n%2
+	}
+	t.Fatalf("%s: no fmt chunk", path)
+	return 0
+}
+
+// TestRecordEightTracks records a 2 s pass on 8 armed tracks from the open input
+// (mono and stereo groups mixed) and checks each take, with no xruns (gol-gj1g6dz).
+func TestRecordEightTracks(t *testing.T) {
+	cur, err := eng.CurrentDevice()
+	must(t, err)
+	if cur.Input == "" {
+		must(t, eng.OpenDevice(DeviceSetup{Type: "CoreAudio", BufferSize: 128}))
+	}
+	ins, err := eng.Inputs()
+	must(t, err)
+	if ins.Audio.Device == "" || len(ins.Audio.Channels) == 0 {
+		t.Skip("no audio input device")
+	}
+	const n = 8
+	d := EditDesc{TempoBPM: 120, TimeSigNum: 4, TimeSigDen: 4, MasterGainDB: testMasterDB}
+	for i := int64(1); i <= n; i++ {
+		d.Tracks = append(d.Tracks, TrackDesc{ID: i})
+	}
+	must(t, eng.BuildEdit(d))
+	must(t, eng.SetRecordFolder(""))
+	if err := eng.Record(); !errors.Is(err, ErrBadArg) {
+		t.Fatalf("record with no folder: %v", err)
+	}
+	dir := t.TempDir()
+	must(t, eng.SetRecordFolder(dir))
+	if err := eng.Record(); !errors.Is(err, ErrBadArg) {
+		t.Fatalf("record with nothing armed: %v", err)
+	}
+
+	// Mono channel 1, mono channel 2, stereo 1+2, repeated (stereo devices only get mono 1 and 1+2).
+	wantCh := map[int64]int{}
+	for i := int64(1); i <= n; i++ {
+		in := InputDesc{Kind: InputAudio, Device: ins.Audio.Device, NumChannels: 1, Monitor: MonitorOff}
+		switch {
+		case len(ins.Audio.Channels) < 2:
+		case i%3 == 2:
+			in.FirstChannel = 1
+		case i%3 == 0:
+			in.NumChannels = 2
+		}
+		wantCh[i] = in.NumChannels
+		must(t, eng.SetTrackInput(i, in))
+	}
+	for i := int64(1); i <= n; i++ {
+		waitInput(t, i, "ready", 3*time.Second)
+		must(t, eng.SetTrackArmed(i, true))
+	}
+
+	const startAt, dur = 1.0, 2.0
+	must(t, eng.SetPosition(startAt))
+	time.Sleep(200 * time.Millisecond)
+	xr0 := xruns(t)
+	must(t, eng.Record())
+	time.Sleep(time.Duration(dur * float64(time.Second)))
+	must(t, eng.Stop())
+	xr := xruns(t) - xr0
+
+	var takes []Take
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		st, err := eng.PollRecording()
+		must(t, err)
+		takes = append(takes, st.Takes...)
+		if !st.Recording {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("still recording 5 s after stop")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if st, err := eng.PollRecording(); err != nil || len(st.Takes) != 0 {
+		t.Fatalf("takes reported twice: %+v %v", st, err)
+	}
+
+	if len(takes) != n {
+		t.Fatalf("got %d takes, want %d: %+v", len(takes), n, takes)
+	}
+	seen := map[int64]bool{}
+	for _, tk := range takes {
+		t.Logf("take %+v", tk)
+		if seen[tk.TrackID] {
+			t.Errorf("two takes on track %d", tk.TrackID)
+		}
+		seen[tk.TrackID] = true
+		if filepath.Dir(tk.Path) != dir {
+			t.Errorf("take %s not in %s", tk.Path, dir)
+		}
+		if math.Abs(tk.Start-startAt) > 0.05 {
+			t.Errorf("track %d: start %.3f, want %.1f", tk.TrackID, tk.Start, startAt)
+		}
+		if tk.Length < dur-0.3 || tk.Length > dur+0.5 {
+			t.Errorf("track %d: length %.3f, want about %.1f", tk.TrackID, tk.Length, dur)
+		}
+		info, err := eng.AudioFileInfo(tk.Path)
+		must(t, err)
+		if info.NumChannels != wantCh[tk.TrackID] {
+			t.Errorf("track %d: %d channels, want %d", tk.TrackID, info.NumChannels, wantCh[tk.TrackID])
+		}
+		if m := readMeters(t); info.SampleRate != m.DeviceSampleRate {
+			t.Errorf("track %d: %v Hz, device runs at %v", tk.TrackID, info.SampleRate, m.DeviceSampleRate)
+		}
+		if b := wavBits(t, tk.Path); b != 24 {
+			t.Errorf("track %d: %d-bit, want 24", tk.TrackID, b)
+		}
+	}
+	m := readMeters(t)
+	t.Logf("%d armed tracks at %d samples / %.0f Hz: %d xruns", n, m.DeviceBufferSize, m.DeviceSampleRate, xr)
+	if xr > 0 {
+		t.Errorf("%d xruns while recording", xr)
+	}
+}
+
+// TestNewestClipWins: where clips on a track overlap, only the newest (highest
+// ID) is heard (que-smwjfjd), and the old one returns when the new one goes.
+func TestNewestClipWins(t *testing.T) {
+	loud := writeTone(t, "loud.wav", 3, 330, 0.5)
+	quiet := writeTone(t, "quiet.wav", 1, 330, 0)
+	must(t, eng.BuildEdit(EditDesc{
+		TempoBPM: 120, TimeSigNum: 4, TimeSigDen: 4, MasterGainDB: testMasterDB,
+		Tracks: []TrackDesc{{ID: 1}},
+		Clips: []ClipDesc{
+			{ID: 10, TrackID: 1, Path: loud, LengthSec: 3},
+			{ID: 11, TrackID: 1, Path: quiet, StartSec: 1, LengthSec: 1}, // newer, on top
+		},
+	}))
+	var s []sample
+	play := func() {
+		time.Sleep(200 * time.Millisecond)
+		must(t, eng.SetPosition(0))
+		must(t, eng.Play())
+		s = record(t, 2900*time.Millisecond)
+		must(t, eng.Stop())
+	}
+	check := func(what string, from, to float64, wantLoud bool) {
+		t.Helper()
+		p, n := loudest(s, from, to)
+		if n < 3 {
+			t.Fatalf("%s: only %d samples in [%.1f, %.1f]", what, n, from, to)
+		}
+		if wantLoud && p < -60 || !wantLoud && p > -90 {
+			t.Fatalf("%s: peak %.1f dB in [%.1f, %.1f], want loud=%v", what, p, from, to, wantLoud)
+		}
+	}
+	play()
+	check("old clip before the new one", 0.2, 0.8, true)
+	check("new silent clip on top", 1.2, 1.8, false)
+	check("old clip after the new one", 2.2, 2.8, true)
+
+	// Gain on the old clip keeps the hole; moving the new one moves the hole.
+	must(t, eng.SetClip(ClipDesc{ID: 10, TrackID: 1, LengthSec: 3, GainDB: -1}))
+	must(t, eng.SetClip(ClipDesc{ID: 11, TrackID: 1, StartSec: 2, LengthSec: 1}))
+	play()
+	check("old clip where the new one was", 1.2, 1.8, true)
+	check("new clip moved to 2 s", 2.2, 2.8, false)
+
+	// A newer clip added under nothing; then removing the top one restores the old.
+	must(t, eng.RemoveClip(11))
+	play()
+	check("old clip whole again", 0.2, 2.8, true)
+	// Layer beats ID: the old clip raised above a newer one covers it.
+	must(t, eng.AddClip(ClipDesc{ID: 13, TrackID: 1, Path: quiet, StartSec: 1, LengthSec: 1}))
+	must(t, eng.SetClip(ClipDesc{ID: 10, TrackID: 1, LengthSec: 3, Layer: 50}))
+	play()
+	check("old clip raised over a newer silent one", 0.2, 2.8, true)
+	must(t, eng.RemoveClip(13))
+	must(t, eng.SetClip(ClipDesc{ID: 10, TrackID: 1, LengthSec: 3}))
+	must(t, eng.AddClip(ClipDesc{ID: 12, TrackID: 1, Path: quiet, StartSec: 0.5, LengthSec: 1}))
+	play()
+	check("added clip on top", 0.7, 1.3, false)
+	check("old clip after it", 1.7, 2.8, true)
 }

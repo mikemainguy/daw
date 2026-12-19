@@ -85,7 +85,10 @@ export function App() {
       if (t instanceof HTMLSelectElement && e.code === "Space") return;
       if (t instanceof HTMLInputElement && t.type !== "range" && t.type !== "checkbox") return; // typing
       if (t instanceof HTMLInputElement && e.code === "Space") return; // let a focused control have Space
-      if (e.code === "Space") {
+      if (e.code === "KeyR" && !e.metaKey && !e.ctrlKey) {
+        e.preventDefault();
+        if (!session.info?.recording) session.send({ type: "record" });
+      } else if (e.code === "Space") {
         e.preventDefault();
         session.send({ type: session.frame?.playing ? "stop" : "play" });
       } else if (e.code === "KeyZ" && (e.metaKey || e.ctrlKey)) {
@@ -160,6 +163,7 @@ export function App() {
       </header>
 
       {session.error && <div className="error">{session.error}</div>}
+      {info?.recordError && <div className="error">{info.recordError}</div>}
       {showAudio && status?.audio && (
         <AudioSettings state={status.audio} project={project?.audio ?? null} onClose={closeAudio} />
       )}
@@ -168,7 +172,15 @@ export function App() {
         <button className="play" disabled={!hasAudio} onClick={() => session.send({ type: playing ? "stop" : "play" })}>
           {playing ? "■ Stop" : "▶ Play"}
         </button>
-        <button disabled={!hasAudio} onClick={() => session.send({ type: "seek", sec: 0 })}>
+        <button
+          className={`rec ${info?.recording ? "on" : ""}`}
+          disabled={!info?.recording && !info?.armed.length}
+          title={info?.armed.length ? "Record armed tracks (R)" : "Arm a track to record"}
+          onClick={() => session.send({ type: info?.recording ? "stop" : "record" })}
+        >
+          ● Rec
+        </button>
+        <button disabled={!hasAudio || info?.recording} onClick={() => session.send({ type: "seek", sec: 0 })}>
           ⏮
         </button>
         <label className="toggle">

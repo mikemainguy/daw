@@ -17,6 +17,7 @@ import (
 	"embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"log"
@@ -444,6 +445,9 @@ func (s *Server) exec(in inbound) (session.Result, error) {
 	case "stop":
 		return session.Result{}, s.transport.Stop()
 	case "seek":
+		if s.sess.Recording() {
+			return session.Result{}, fmt.Errorf("seek: %w", session.ErrRecording)
+		}
 		return session.Result{}, s.transport.SetPosition(in.Sec)
 	case "sync":
 		return session.Result{}, nil // the snapshot follows the result
@@ -456,6 +460,9 @@ func (s *Server) exec(in inbound) (session.Result, error) {
 		s.latMu.Unlock()
 		return session.Result{}, nil
 	case "setUserAudio", "scanDevices":
+		if s.sess.Recording() { // reopening the device would end the pass
+			return session.Result{}, fmt.Errorf("%s: %w", in.Type, session.ErrRecording)
+		}
 		s.mu.Lock()
 		a := s.audio
 		s.mu.Unlock()

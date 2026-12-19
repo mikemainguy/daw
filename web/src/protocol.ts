@@ -10,6 +10,20 @@ export type Clip = {
   offset: number;
   length: number;
   gainDb: number;
+  /** stacking where clips overlap: the highest (layer, id) is heard */
+  layer?: number;
+};
+
+/** What a track records from: a channel (or stereo pair) of the open audio input, or a MIDI input. */
+export type Input = {
+  kind: "audio" | "midi";
+  device: string;
+  /** audio: 0-based first channel */
+  channel?: number;
+  /** audio: 1 or 2 */
+  channels?: number;
+  /** absent means auto */
+  monitor?: "auto" | "off" | "on";
 };
 
 export type Track = {
@@ -20,6 +34,7 @@ export type Track = {
   pan: number;
   mute: boolean;
   solo: boolean;
+  input?: Input;
   clips: Clip[];
 };
 
@@ -82,6 +97,12 @@ export type Info = {
   canRedo: boolean;
   undoLabel?: string;
   redoLabel?: string;
+  /** armed track ids, in track order (session state, not saved) */
+  armed: number[];
+  /** a record pass is running, or its takes are not clips yet */
+  recording: boolean;
+  /** why the last record pass went wrong; cleared by the next one */
+  recordError?: string;
 };
 
 export type Snapshot = { type: "project"; version: number; info: Info; project: Project };
@@ -97,7 +118,24 @@ export type Patch = {
   order?: number[];
 };
 
-export type Status = { type: "status"; device: string; audio?: AudioState };
+export type Inputs = { audio: { device: string; channels: string[] | null }; midi: string[] | null };
+
+export type InputStatus = {
+  trackId: number;
+  state: "ready" | "pending" | "unavailable";
+  armed: boolean;
+  monitoring: boolean;
+};
+
+export type Status = {
+  type: "status";
+  device: string;
+  audio?: AudioState;
+  /** what tracks can record from */
+  inputs?: Inputs;
+  /** one entry per track that has an input */
+  inputStatus: InputStatus[];
+};
 
 export type Result = {
   type: "result";
@@ -153,6 +191,8 @@ export type Command =
   | { type: "addTrack"; name?: string; color?: string; index?: number }
   | { type: "removeTrack"; trackId: number }
   | { type: "moveTrack"; trackId: number; index: number }
+  | { type: "setTrackInput"; trackId: number; input?: Input }
+  | { type: "armTrack"; trackId: number; on: boolean }
   | ({
       type: "setTrack";
       trackId: number;
@@ -174,6 +214,7 @@ export type Command =
   | { type: "loop"; on: boolean }
   // transport & housekeeping (not part of the model)
   | { type: "play" }
+  | { type: "record" }
   | { type: "stop" }
   | { type: "seek"; sec: number }
   | { type: "sync" }

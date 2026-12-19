@@ -63,6 +63,8 @@ type ClipDesc struct {
 	OffsetSec float64
 	LengthSec float64
 	GainDB    float32
+	// Layer orders overlapping clips on a track: the highest (Layer, ID) is heard.
+	Layer int64
 }
 
 // EditDesc is a whole project, for BuildEdit. Tracks are in display order.
@@ -150,7 +152,7 @@ func cclip(c ClipDesc, path *C.char) C.engine_clip_desc_t {
 	return C.engine_clip_desc_t{
 		id: C.int64_t(c.ID), track_id: C.int64_t(c.TrackID), path: path,
 		start_sec: C.double(c.StartSec), offset_sec: C.double(c.OffsetSec),
-		length_sec: C.double(c.LengthSec), gain_db: C.float(c.GainDB),
+		length_sec: C.double(c.LengthSec), gain_db: C.float(c.GainDB), layer: C.int64_t(c.Layer),
 	}
 }
 
@@ -421,6 +423,46 @@ func (e *Engine) SetTrackInput(trackID int64, d InputDesc) error {
 // SetTrackArmed arms a track that has an input.
 func (e *Engine) SetTrackArmed(trackID int64, armed bool) error {
 	return e.err(C.engine_track_set_armed(e.h, C.int64_t(trackID), cbool(armed)))
+}
+
+// Take is one finished recording on one track. Path is absolute; the clip it
+// becomes plays [Offset, Offset+Length) of the file at Start.
+type Take struct {
+	TrackID int64   `json:"trackId"`
+	Path    string  `json:"path"`
+	Start   float64 `json:"startSec"`
+	Offset  float64 `json:"offsetSec"`
+	Length  float64 `json:"lengthSec"`
+}
+
+// RecordState is what PollRecording reports: whether a pass is still running
+// (or has takes not yet reported), and the takes finished since the last poll.
+type RecordState struct {
+	Recording bool `json:"recording"`
+	// Interrupted: the last pass ended without Stop (a device went away); its
+	// takes may be lost. Reported once.
+	Interrupted bool   `json:"interrupted"`
+	Takes       []Take `json:"takes"`
+}
+
+// SetRecordFolder names the existing directory new takes go to; "" clears it.
+func (e *Engine) SetRecordFolder(dir string) error {
+	cs := C.CString(dir)
+	defer C.free(unsafe.Pointer(cs))
+	return e.err(C.engine_set_record_folder(e.h, cs))
+}
+
+// Record starts a record pass on every armed track whose input is ready.
+// Stop ends it.
+func (e *Engine) Record() error {
+	return e.err(C.engine_record(e.h))
+}
+
+// PollRecording reports each finished take exactly once.
+func (e *Engine) PollRecording() (RecordState, error) {
+	var out RecordState
+	err := e.jsonCall(func(p *C.char, n C.int32_t) C.int { return C.engine_record_poll(e.h, p, n) }, &out)
+	return out, err
 }
 
 // Inputs lists the open audio input's channels and the connected MIDI inputs.

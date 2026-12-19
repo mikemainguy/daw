@@ -107,3 +107,11 @@ footer {
 .field span { color: var(--muted); }
 .field select { min-width: 0; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 4px; padding: 4px 6px; font: inherit; }
 button.link { background: none; border: none; padding: 0; color: var(--muted); text-decoration: underline; font-size: 11px; cursor: pointer; }
+.head .name { flex: 1; min-width: 0; }
+.head select.input { font-size: 11px; width: 96px; flex: none; }
+.ms.arm { color: #f7768e; }
+.ms.arm.on { background: #f7768e; color: #111; }
+.ms.arm.warn { outline: 1px solid #e0af68; }
+.transport .rec { color: #f7768e; }
+.transport .rec.on { background: #f7768e; color: #111; animation: recpulse 1s ease-in-out infinite alternate; }
+@keyframes recpulse { from { opacity: 1; } to { opacity: 0.6; } }

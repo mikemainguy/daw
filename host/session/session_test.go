@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"daw/engine"
@@ -459,4 +460,142 @@ func TestTrackInputsAndArming(t *testing.T) {
 		t.Fatalf("reopened: input %+v armed %v", d, s.info.Armed)
 	}
 	checkAll(t, s, f, c)
+}
+
+func TestRecordPass(t *testing.T) {
+	s, f, c := newSession(t)
+	drums := apply(t, s, Command{Type: "addTrack", Name: ptr("Drums")}).TrackID
+	bass := apply(t, s, Command{Type: "addTrack", Name: ptr("Bass")}).TrackID
+	old := apply(t, s, Command{Type: "importAudio", Path: writeAudio(t, "old.wav", 3000), TrackID: drums}).ClipID
+	if _, err := s.Apply(Command{Type: "record"}); err == nil {
+		t.Fatal("recorded with nothing armed")
+	}
+	mic := project.Input{Kind: project.InputAudio, Device: "Yeti", Channels: 1}
+	apply(t, s, Command{Type: "setTrackInput", TrackID: drums, Input: &mic})
+	apply(t, s, Command{Type: "setTrackInput", TrackID: bass, Input: &mic})
+	apply(t, s, Command{Type: "armTrack", TrackID: drums, On: true})
+	apply(t, s, Command{Type: "armTrack", TrackID: bass, On: true})
+	must(t, f.SetPosition(1))
+	f.Looping = true
+	undoBefore := len(s.undo)
+
+	apply(t, s, Command{Type: "record"})
+	if !s.info.Recording || !c.info.Recording || !s.Recording() || f.Looping {
+		t.Fatalf("recording: session %v client %v engine looping %v", s.info.Recording, c.info.Recording, f.Looping)
+	}
+	// Only edits that leave the graph and timeline alone are allowed meanwhile.
+	for _, cmd := range []Command{{Type: "addTrack"}, {Type: "undo"}, {Type: "loop", On: true},
+		{Type: "setClip", ClipID: old, Start: ptr(2.0)}, {Type: "armTrack", TrackID: drums}, {Type: "newProject"}} {
+		if _, err := s.Apply(cmd); !errors.Is(err, ErrRecording) {
+			t.Fatalf("%s while recording: %v", cmd.Type, err)
+		}
+	}
+	apply(t, s, Command{Type: "setTrack", TrackID: bass, GainDB: ptr(-3.0)})
+	must(t, s.pollRecording())
+	if !s.info.Recording {
+		t.Fatal("pass ended before stop")
+	}
+
+	must(t, f.Stop())
+	must(t, s.pollRecording())
+	if s.info.Recording || c.info.Recording || s.Recording() || !f.Looping {
+		t.Fatalf("after stop: recording %v client %v looping %v", s.info.Recording, c.info.Recording, f.Looping)
+	}
+	var takes []project.Clip
+	for _, id := range []int64{drums, bass} {
+		tr, _ := s.model.Track(id)
+		cl := tr.Clips[len(tr.Clips)-1]
+		if !strings.HasPrefix(cl.Source, "audio/take-") || cl.Start != 1 || cl.Length != 0.5 || cl.Layer != cl.ID {
+			t.Fatalf("take on track %d: %+v", id, cl)
+		}
+		takes = append(takes, cl)
+	}
+	if takes[0].Name != "Drums take 1" {
+		t.Fatalf("take name %q", takes[0].Name)
+	}
+	if oldClip, _ := s.model.Clip(old); oldClip == nil || takes[0].Layer <= oldClip.Layer {
+		t.Fatal("old clip lost, or the take is not on top")
+	}
+	checkAll(t, s, f, c)
+
+	// One undo step for the whole pass.
+	if s.info.UndoLabel != "Record" || len(s.undo) != undoBefore+2 { // +1 setTrack, +1 Record
+		t.Fatalf("undo %q, %d steps", s.info.UndoLabel, len(s.undo)-undoBefore)
+	}
+	apply(t, s, Command{Type: "undo"})
+	for _, tk := range takes {
+		if cl, _ := s.model.Clip(tk.ID); cl != nil {
+			t.Fatalf("take %d survived undo", tk.ID)
+		}
+	}
+	checkAll(t, s, f, c)
+	apply(t, s, Command{Type: "redo"})
+	checkAll(t, s, f, c)
+
+	// A second pass gets new files and stacks on top of the first.
+	apply(t, s, Command{Type: "record"})
+	must(t, f.Stop())
+	must(t, s.pollRecording())
+	tr, _ := s.model.Track(drums)
+	second := tr.Clips[len(tr.Clips)-1]
+	if second.Source == takes[0].Source || second.Layer <= takes[0].Layer || second.Name != "Drums take 2" {
+		t.Fatalf("second take %+v, first %+v", second, takes[0])
+	}
+	checkAll(t, s, f, c)
+
+	// A pass a device change ends is reported, and the next pass clears the report.
+	apply(t, s, Command{Type: "record"})
+	f.InterruptRecording()
+	must(t, s.pollRecording())
+	if s.info.Recording || s.info.RecordError == "" || c.info.RecordError == "" {
+		t.Fatalf("interrupted pass: recording %v error %q", s.info.Recording, s.info.RecordError)
+	}
+	apply(t, s, Command{Type: "record"})
+	if s.info.RecordError != "" {
+		t.Fatalf("error kept into the next pass: %q", s.info.RecordError)
+	}
+	must(t, f.Stop())
+	must(t, s.pollRecording())
+	checkAll(t, s, f, c)
+}
+
+func TestClipLayers(t *testing.T) {
+	s, f, c := newSession(t)
+	a := apply(t, s, Command{Type: "addTrack"}).TrackID
+	b := apply(t, s, Command{Type: "addTrack"}).TrackID
+	x := apply(t, s, Command{Type: "importAudio", Path: writeAudio(t, "x.wav", 2000), TrackID: a}).ClipID
+	y := apply(t, s, Command{Type: "importAudio", Path: writeAudio(t, "y.wav", 2000), TrackID: a}).ClipID
+	layer := func(id int64) int64 { cl, _ := s.model.Clip(id); return cl.Layer }
+	if layer(y) <= layer(x) {
+		t.Fatal("newer clip not on top")
+	}
+	// A left trim (start and offset together) keeps the stacking; a move raises.
+	apply(t, s, Command{Type: "setClip", ClipID: x, Start: ptr(0.5), Offset: ptr(0.5), Length: ptr(1.5)})
+	if layer(x) > layer(y) {
+		t.Fatal("trim raised the clip")
+	}
+	apply(t, s, Command{Type: "setClip", ClipID: x, Start: ptr(1.0)})
+	if layer(x) <= layer(y) {
+		t.Fatal("move did not raise the clip")
+	}
+	// Already on top: moving again uses no new ID.
+	next := s.model.NextID
+	apply(t, s, Command{Type: "setClip", ClipID: x, Start: ptr(1.5)})
+	if s.model.NextID != next {
+		t.Fatal("re-raised a clip already on top")
+	}
+	// Moving to another track raises it above that track's clips.
+	z := apply(t, s, Command{Type: "importAudio", Path: writeAudio(t, "z.wav", 2000), TrackID: b}).ClipID
+	apply(t, s, Command{Type: "setClip", ClipID: y, TrackID: b})
+	if layer(y) <= layer(z) {
+		t.Fatal("clip moved to a track is not on top there")
+	}
+	checkAll(t, s, f, c)
+}
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
 }

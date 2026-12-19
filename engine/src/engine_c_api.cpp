@@ -15,6 +15,8 @@
 #include <algorithm>
 #include <array>
 #include <climits>
+#include <functional>
+#include <optional>
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
@@ -200,20 +202,76 @@ struct DawBehaviour : te::EngineBehaviour
 
     // (first channel, channel count) pairs; message thread only.
     std::vector<std::pair<uint32_t, uint32_t>> inputGroups;
+
+    // Recording: takes go to recordFolder as take-<date>-<time>-<takeName(track)>.wav.
+    // Message thread only.
+    juce::File recordFolder;
+    std::function<juce::String (te::Track&)> takeName;
+
+    juce::File getDefaultFolderForAudioRecordings (te::Edit&) override  { return recordFolder; }
+
+    juce::File getFileForNewAudioRecording (te::Track& t, const juce::String& ext) override
+    {
+        if (! recordFolder.isDirectory())
+            return {};
+
+        auto stem = "take-" + juce::Time::getCurrentTime().formatted ("%Y%m%d-%H%M%S");
+
+        if (takeName)
+            if (auto n = takeName (t); n.isNotEmpty())
+                stem << "-" << n;
+
+        return recordFolder.getNonexistentChildFile (stem, ext, false);
+    }
 };
 
 te::TimePosition tp (double s)  { return te::TimePosition::fromSeconds (s); }
 te::TimeDuration td (double s)  { return te::TimeDuration::fromSeconds (s); }
 } // namespace
 
-struct engine : private juce::Timer
+struct engine : private juce::Timer, private te::TransportControl::Listener
 {
+    // Go's clips and the Tracktion clips that play them; see restack().
+    struct ClipModel
+    {
+        int64_t track = 0;
+        juce::File file;
+        double start = 0, offset = 0, length = 0;
+        float gainDb = 0;
+        int64_t layer = 0;
+    };
+
+    struct Segment
+    {
+        double start = 0, offset = 0, length = 0;
+        te::EditItemID item;
+    };
+
+    struct Clips
+    {
+        std::map<int64_t, ClipModel> models;                // what Go asked for
+        std::map<int64_t, std::vector<Segment>> segments;   // what plays it
+    };
+
     engine()
     {
         auto b = std::make_unique<DawBehaviour>();
         behaviour = b.get();
+        behaviour->takeName = [this] (te::Track& t)
+        {
+            auto id = goTrackId (t);
+            return id ? "t" + juce::String (*id) : juce::String();
+        };
         tracktionEngine = std::make_unique<te::Engine> ("audio-daw", nullptr, std::move (b));
         tracktionEngine->getPluginManager().createBuiltInType<MeterTapPlugin>();
+
+        // Tracktion's first MIDI scan otherwise waits for the 4 s hot-plug timer,
+        // and the device rebuild it triggers would end a take started before it.
+        // Scan as soon as the message loop runs. (Also undoes a scan interval of 0
+        // left in the settings by a crash during a take; see startRecordPass.)
+        auto& dm = tracktionEngine->getDeviceManager();
+        dm.setMidiDeviceScanIntervalSeconds (midiScanSeconds);
+        dm.rescanMidiDeviceList();
         formats.registerBasicFormats();
         startTimerHz (20);
     }
@@ -226,6 +284,11 @@ struct engine : private juce::Timer
             detachAllTrackMeters();
             masterTap = nullptr;
             meteredContext = nullptr;
+            recordedClips.clear();
+
+            if (edit != nullptr)
+                edit->getTransport().removeListener (this);
+
             edit.reset();
         }
         tracktionEngine.reset();
@@ -236,7 +299,7 @@ struct engine : private juce::Timer
     {
         // Tracktion stops transports when it rebuilds devices (e.g. its first MIDI
         // scan after startup). The user's intent lives here, so resync to it.
-        if (edit != nullptr && wantPlaying.load())
+        if (edit != nullptr && wantPlaying.load() && ! recordPass)
         {
             auto& transport = edit->getTransport();
 
@@ -267,7 +330,132 @@ struct engine : private juce::Timer
             polled.xruns = dev->getXRunCount();
         }
 
+        collectTakes();
         reconcileInputs();
+    }
+
+    // ---- recording (message thread) -------------------------------------------
+    struct Take
+    {
+        int64_t trackId;
+        juce::String path;
+        double start, offset, length;
+    };
+
+    // A device-list rebuild during a take loses it: Tracktion clears the playback
+    // graph before stopping the recordings, which then look empty and are deleted.
+    // So nothing of ours rebuilds devices during a pass, and Tracktion's MIDI
+    // hot-plug scan pauses until it ends. (An audio device vanishing still loses it.)
+    static constexpr int midiScanSeconds = 4;
+
+    bool recordPass = false;                    // started, and not every take handed over yet
+    bool stopRequested = false;                 // engine_stop ended the pass, rather than something else
+    bool interrupted = false;                   // the last pass ended without engine_stop; for the next poll
+    std::vector<te::Clip::Ptr> recordedClips;   // Tracktion's clips for finished takes
+    std::vector<Take> finishedTakes;            // waiting for engine_record_poll
+
+    std::optional<int64_t> goTrackId (const te::Track& t) const
+    {
+        for (auto& [id, item] : trackIds)
+            if (item == t.itemID)
+                return id;
+        return std::nullopt;
+    }
+
+    // Called on the message thread from inside Tracktion's stop. The clips are
+    // still in use there, so they are only collected on the next tick.
+    void recordingFinished (te::InputDeviceInstance&, te::EditItemID,
+                            const juce::ReferenceCountedArray<te::Clip>& clips) override
+    {
+        for (auto* c : clips)
+            recordedClips.emplace_back (c);
+    }
+
+    bool anyInputRecording() const
+    {
+        if (auto* ctx = edit != nullptr ? edit->getCurrentPlaybackContext() : nullptr)
+            for (auto* inst : ctx->getAllInputs())
+                if (inst->isRecording())
+                    return true;
+        return false;
+    }
+
+    // Once a pass has fully stopped, turns Tracktion's recorded clips into takes
+    // for Go and removes them: the clips come back from Go's model with Go's IDs.
+    void collectTakes()
+    {
+        if (edit == nullptr)
+        {
+            recordedClips.clear();
+            endRecordPass();
+            return;
+        }
+
+        auto& tr = edit->getTransport();
+
+        if (tr.isRecording() || tr.isRecordingStopping() || anyInputRecording())
+            return;
+
+        for (auto& c : recordedClips)
+        {
+            auto* wc = dynamic_cast<te::WaveAudioClip*> (c.get());
+            auto* t = c->getTrack();
+
+            if (wc != nullptr && t != nullptr)
+            {
+                if (auto id = goTrackId (*t))
+                {
+                    auto pos = c->getPosition();
+                    finishedTakes.push_back ({ *id, wc->getOriginalFile().getFullPathName(),
+                                               pos.getStart().inSeconds(), pos.getOffset().inSeconds(),
+                                               pos.getLength().inSeconds() });
+                }
+            }
+
+            c->removeFromParent();
+        }
+
+        recordedClips.clear();
+        endRecordPass();
+    }
+
+    void startRecordPass()
+    {
+        recordPass = true;
+        stopRequested = interrupted = false;
+        tracktionEngine->getDeviceManager().setMidiDeviceScanIntervalSeconds (0);
+    }
+
+    void endRecordPass()
+    {
+        if (! recordPass)
+            return;
+
+        interrupted = ! stopRequested;
+        recordPass = stopRequested = false;
+        tracktionEngine->getDeviceManager().setMidiDeviceScanIntervalSeconds (midiScanSeconds);
+    }
+
+    juce::var recordStateVar() const
+    {
+        juce::Array<juce::var> takes;
+
+        for (auto& t : finishedTakes)
+        {
+            auto obj = new juce::DynamicObject();
+            obj->setProperty ("trackId", (juce::int64) t.trackId);
+            obj->setProperty ("path", t.path);
+            obj->setProperty ("startSec", t.start);
+            obj->setProperty ("offsetSec", t.offset);
+            obj->setProperty ("lengthSec", t.length);
+            takes.add (juce::var (obj));
+        }
+
+        auto obj = new juce::DynamicObject();
+        obj->setProperty ("recording", recordPass);
+        obj->setProperty ("interrupted", interrupted);
+        obj->setProperty ("takes", takes);
+        return juce::var (obj);
     }
 
     // ---- track inputs (message thread) ----------------------------------------
@@ -334,7 +522,8 @@ struct engine : private juce::Timer
 
                 if (! m->isEnabled())
                 {
-                    m->setEnabled (true);   // rescans asynchronously
+                    if (! recordPass)   // enabling rebuilds the device list
+                        m->setEnabled (true);   // rescans asynchronously
                     return nullptr;
                 }
 
@@ -361,7 +550,7 @@ struct engine : private juce::Timer
     void reconcileInputs()
     {
         auto& dm = tracktionEngine->getDeviceManager();
-        const bool recording = edit != nullptr && edit->getTransport().isRecording();
+        const bool recording = recordPass || (edit != nullptr && edit->getTransport().isRecording());
 
         // 1. The wave input groups the tracks need on the open device.
         const auto inName = currentInputDeviceName();
@@ -434,8 +623,11 @@ struct engine : private juce::Timer
                 }
             }
 
-            if (inst->isRecordingEnabled (item) != w.armed)
-                inst->setRecordingEnabled (item, w.armed);
+            // MIDI records once there are MIDI clips (iss-946b8qx); until then it only monitors.
+            const bool rec = w.armed && w.kind == ENGINE_INPUT_AUDIO;
+
+            if (inst->isRecordingEnabled (item) != rec)
+                inst->setRecordingEnabled (item, rec);
 
             auto& dev = inst->getInputDevice();
 
@@ -532,21 +724,28 @@ struct engine : private juce::Timer
     }
 
     void installEdit (std::unique_ptr<te::Edit> newEdit, std::map<int64_t, te::EditItemID> newTracks,
-                      std::map<int64_t, te::EditItemID> newClips, TapPtr newMasterTap,
+                      Clips newClips, TapPtr newMasterTap,
                       std::vector<std::pair<int64_t, TapPtr>> newTrackTaps)
     {
         std::lock_guard lock (editMutex);
 
         if (edit != nullptr)
-            edit->getTransport().stop (false, true);
+        {
+            // Go never rebuilds during a pass; if it happens anyway, the pass is lost.
+            edit->getTransport().stop (recordPass, true);
+            edit->getTransport().removeListener (this);
+        }
 
+        recordedClips.clear();
+        endRecordPass();
+        interrupted = false;
         wantPlaying = false;
         meteredContext = nullptr;
         detachAllTrackMeters();
         masterTap = nullptr;
         edit = std::move (newEdit);
         trackIds = std::move (newTracks);
-        clipIds = std::move (newClips);
+        clipState = std::move (newClips);
         masterTap = std::move (newMasterTap);
         masterSlot.clear();
         masterTap->slot.store (&masterSlot, std::memory_order_release);
@@ -554,6 +753,7 @@ struct engine : private juce::Timer
         for (auto& [id, tap] : newTrackTaps)
             attachTrackMeter (id, tap);
 
+        edit->getTransport().addListener (this);
         edit->getTransport().ensureContextAllocated();
         meteredContext = edit->getCurrentPlaybackContext();
     }
@@ -567,12 +767,131 @@ struct engine : private juce::Timer
                                     : dynamic_cast<te::AudioTrack*> (te::findTrackForID (*edit, it->second));
     }
 
-    te::WaveAudioClip* clip (int64_t id) const
+    // ---- clips and stacking (message thread, any Edit) ------------------------
+    // Clips on a track may overlap. The top one (highest layer, then ID) is heard,
+    // and one below only where nothing above covers it (que-smwjfjd: a new take goes
+    // on top, the old clip stays underneath). Go sets layers. Tracktion would mix
+    // overlapping clips, so each Go clip plays as one Tracktion clip per visible part.
+    static constexpr double minSegment = 1.0e-4;   // shorter visible slivers are dropped
+
+    static void removeSegments (te::Edit& ed, std::vector<Segment>& segs)
     {
-        if (edit == nullptr) return nullptr;
-        auto it = clipIds.find (id);
-        return it == clipIds.end() ? nullptr
-                                   : dynamic_cast<te::WaveAudioClip*> (te::findClipForID (*edit, it->second));
+        for (auto& sg : segs)
+            if (auto* c = te::findClipForID (ed, sg.item))
+                c->removeFromParent();
+        segs.clear();
+    }
+
+    // Recomputes which parts of each clip on the track are heard and updates only
+    // the Tracktion clips whose parts changed (a gain change just sets gain).
+    void restack (te::AudioTrack& t, int64_t trackId, Clips& cs)
+    {
+        std::vector<std::pair<std::pair<int64_t, int64_t>, int64_t>> order;   // ((layer, id), id), top first
+
+        for (auto& [id, m] : cs.models)
+            if (m.track == trackId)
+                order.push_back ({ { m.layer, id }, id });
+
+        std::sort (order.begin(), order.end(), [] (auto& a, auto& b) { return a.first > b.first; });
+        std::vector<std::pair<double, double>> covered;   // sorted, disjoint
+
+        for (auto& [key, id] : order)
+        {
+            const auto& m = cs.models.at (id);
+
+            const double end = m.start + m.length;
+            std::vector<Segment> want;
+            auto add = [&] (double a, double b)
+            {
+                if (b - a >= minSegment)
+                    want.push_back ({ a, m.offset + (a - m.start), b - a, {} });
+            };
+
+            double cur = m.start;
+
+            for (auto [cs0, ce0] : covered)
+            {
+                if (ce0 <= cur)
+                    continue;
+                if (cs0 >= end)
+                    break;
+                if (cs0 > cur)
+                    add (cur, cs0);
+                cur = std::max (cur, ce0);
+                if (cur >= end)
+                    break;
+            }
+
+            if (cur < end)
+                add (cur, end);
+
+            covered.emplace_back (m.start, end);
+            std::sort (covered.begin(), covered.end());
+            std::vector<std::pair<double, double>> merged;
+
+            for (auto r : covered)
+            {
+                if (! merged.empty() && r.first <= merged.back().second)
+                    merged.back().second = std::max (merged.back().second, r.second);
+                else
+                    merged.push_back (r);
+            }
+
+            covered = std::move (merged);
+            applySegments (t, m, want, cs.segments[id]);
+        }
+    }
+
+    void applySegments (te::AudioTrack& t, const ClipModel& m, std::vector<Segment>& want, std::vector<Segment>& have)
+    {
+        auto& ed = t.edit;
+        auto near = [] (double a, double b) { return std::abs (a - b) < 1.0e-9; };
+        bool same = want.size() == have.size();
+
+        for (size_t i = 0; same && i < want.size(); ++i)
+        {
+            auto* c = te::findClipForID (ed, have[i].item);
+            same = c != nullptr && c->getTrack() == &t
+                && near (want[i].start, have[i].start) && near (want[i].offset, have[i].offset)
+                && near (want[i].length, have[i].length);
+        }
+
+        if (same)
+        {
+            for (auto& sg : have)
+                if (auto* c = dynamic_cast<te::WaveAudioClip*> (te::findClipForID (ed, sg.item)))
+                    if (c->getGainDB() != m.gainDb)
+                        c->setGainDB (m.gainDb);
+            return;
+        }
+
+        removeSegments (ed, have);
+
+        for (auto& w : want)
+        {
+            te::ClipPosition pos { { tp (w.start), td (w.length) }, td (w.offset) };
+            auto c = t.insertWaveClip (m.file.getFileNameWithoutExtension(), m.file, pos, false);
+
+            if (c == nullptr)
+                throw std::runtime_error ("could not insert clip from " + m.file.getFullPathName().toStdString());
+
+            c->setGainDB (m.gainDb);
+            w.item = c->itemID;
+        }
+
+        have = std::move (want);
+    }
+
+    // Checks and opens the file of a new clip; throws if it can't be played.
+    ClipModel clipModel (const engine_clip_desc_t& d)
+    {
+        const juce::File file (juce::String::fromUTF8 (d.path));
+
+        if (! file.existsAsFile())
+            throw std::runtime_error ("no such file: " + file.getFullPathName().toStdString());
+
+        warmFile (file, d.offset_sec);
+        return { d.track_id, file, d.start_sec, d.offset_sec, d.length_sec, juce::jlimit (-100.0f, 24.0f, d.gain_db), d.layer };
     }
 
     // ---- shared edit-building helpers (message thread, any Edit) ------------
@@ -618,15 +937,10 @@ struct engine : private juce::Timer
         if (t.isSolo (false) != (d.solo != 0))  t.setSolo (d.solo != 0);
     }
 
-    static te::ClipPosition clipPos (const engine_clip_desc_t& d)
-    {
-        return { { tp (d.start_sec), td (d.length_sec) }, td (d.offset_sec) };
-    }
-
     static bool validClip (const engine_clip_desc_t& d)
     {
         return std::isfinite (d.start_sec) && std::isfinite (d.offset_sec) && std::isfinite (d.length_sec)
-            && d.start_sec >= 0 && d.offset_sec >= 0 && d.length_sec > 0;
+            && d.start_sec >= 0 && d.offset_sec >= 0 && d.length_sec > 0 && d.layer >= 0;
     }
 
     // Tracktion plays clips through memory-mapped readers that a background thread
@@ -659,23 +973,6 @@ struct engine : private juce::Timer
         r->readSamples (dest, nch, 0, n, 1000);
     }
 
-    te::WaveAudioClip* insertClip (te::AudioTrack& t, const engine_clip_desc_t& d)
-    {
-        const juce::File file (juce::String::fromUTF8 (d.path));
-
-        if (! file.existsAsFile())
-            throw std::runtime_error ("no such file: " + file.getFullPathName().toStdString());
-
-        warmFile (file, d.offset_sec);
-
-        auto c = t.insertWaveClip (file.getFileNameWithoutExtension(), file, clipPos (d), false);
-
-        if (c == nullptr)
-            throw std::runtime_error ("could not insert clip from " + file.getFullPathName().toStdString());
-
-        c->setGainDB (juce::jlimit (-100.0f, 24.0f, d.gain_db));
-        return c.get();
-    }
 
     static void setTempo (te::Edit& ed, double bpm, int num, int den)
     {
@@ -700,7 +997,8 @@ struct engine : private juce::Timer
     std::array<int64_t, ENGINE_MAX_TRACK_METERS> trackSlotIds {};
 
     std::unique_ptr<te::Edit> edit;
-    std::map<int64_t, te::EditItemID> trackIds, clipIds;
+    std::map<int64_t, te::EditItemID> trackIds;
+    Clips clipState;
     TapPtr masterTap;
     std::map<int64_t, std::pair<int, TapPtr>> trackTaps;   // track id -> (slot, tap)
 
@@ -832,7 +1130,8 @@ int engine_build_edit (engine_t* e, const engine_edit_desc_t* d)
 
         engine::setTempo (*ed, d->tempo_bpm, d->time_sig_num, d->time_sig_den);
 
-        std::map<int64_t, te::EditItemID> tracks, clips;
+        std::map<int64_t, te::EditItemID> tracks;
+        engine::Clips clips;
         std::map<int64_t, te::AudioTrack*> byId;
         std::vector<std::pair<int64_t, engine::TapPtr>> trackTaps;
         te::Track* preceding = engine::precedingFor (*ed, 0, nullptr);
@@ -864,14 +1163,17 @@ int engine_build_edit (engine_t* e, const engine_edit_desc_t* d)
             const auto& cd = d->clips[i];
             auto it = byId.find (cd.track_id);
 
-            if (it == byId.end() || clips.count (cd.id) != 0 || cd.path == nullptr || ! engine::validClip (cd))
+            if (it == byId.end() || clips.models.count (cd.id) != 0 || cd.path == nullptr || ! engine::validClip (cd))
             {
                 e->setError ("bad clip " + std::to_string (cd.id));
                 return ENGINE_ERR_BAD_ARG;
             }
 
-            clips[cd.id] = e->insertClip (*it->second, cd)->itemID;
+            clips.models[cd.id] = e->clipModel (cd);
         }
+
+        for (auto& [id, t] : byId)
+            e->restack (*t, id, clips);
 
         auto tap = engine::addTap (ed->getMasterPluginList(), nullptr);   // slot attached on install
         tap->setGainDb (d->master_gain_db);
@@ -936,9 +1238,20 @@ int engine_track_remove (engine_t* e, int64_t id)
         if (t == nullptr)
             return ENGINE_ERR_BAD_ARG;
 
-        for (auto* c : t->getClips())
-            for (auto it = e->clipIds.begin(); it != e->clipIds.end();)
-                it = it->second == c->itemID ? e->clipIds.erase (it) : std::next (it);
+        auto& cs = e->clipState;
+
+        for (auto it = cs.models.begin(); it != cs.models.end();)
+        {
+            if (it->second.track == id)
+            {
+                cs.segments.erase (it->first);   // Tracktion deletes the clips with the track
+                it = cs.models.erase (it);
+            }
+            else
+            {
+                ++it;
+            }
+        }
 
         {
             std::lock_guard lock (e->editMutex);
@@ -988,14 +1301,28 @@ int engine_clip_add (engine_t* e, const engine_clip_desc_t* d)
     if (d == nullptr || d->path == nullptr || ! engine::validClip (*d))
         return ENGINE_ERR_BAD_ARG;
 
-    return withEdit (e, [&] (te::Edit&) -> int
+    return withEdit (e, [&] (te::Edit& ed) -> int
     {
         auto* t = e->track (d->track_id);
 
-        if (t == nullptr || e->clipIds.count (d->id) != 0)
+        if (t == nullptr || e->clipState.models.count (d->id) != 0)
             return ENGINE_ERR_BAD_ARG;
 
-        e->clipIds[d->id] = e->insertClip (*t, *d)->itemID;
+        e->clipState.models[d->id] = e->clipModel (*d);
+
+        try
+        {
+            e->restack (*t, d->track_id, e->clipState);
+        }
+        catch (...)
+        {
+            engine::removeSegments (ed, e->clipState.segments[d->id]);
+            e->clipState.segments.erase (d->id);
+            e->clipState.models.erase (d->id);
+            e->restack (*t, d->track_id, e->clipState);
+            throw;
+        }
+
         return ENGINE_OK;
     });
 }
@@ -1007,32 +1334,48 @@ int engine_clip_set (engine_t* e, const engine_clip_desc_t* d)
 
     return withEdit (e, [&] (te::Edit&) -> int
     {
-        auto* c = e->clip (d->id);
+        auto it = e->clipState.models.find (d->id);
         auto* t = e->track (d->track_id);
 
-        if (c == nullptr || t == nullptr)
+        if (it == e->clipState.models.end() || t == nullptr)
             return ENGINE_ERR_BAD_ARG;
 
-        if (c->getTrack() != t && ! c->moveTo (*t))
-            throw std::runtime_error ("could not move clip to track");
+        auto& m = it->second;
+        const auto oldTrack = m.track;
+        m.track = d->track_id;
+        m.start = d->start_sec;
+        m.offset = d->offset_sec;
+        m.length = d->length_sec;
+        m.gainDb = juce::jlimit (-100.0f, 24.0f, d->gain_db);
+        m.layer = d->layer;
 
-        c->setPosition (engine::clipPos (*d));
-        c->setGainDB (juce::jlimit (-100.0f, 24.0f, d->gain_db));
+        e->restack (*t, m.track, e->clipState);
+
+        if (oldTrack != m.track)
+            if (auto* ot = e->track (oldTrack))
+                e->restack (*ot, oldTrack, e->clipState);
+
         return ENGINE_OK;
     });
 }
 
 int engine_clip_remove (engine_t* e, int64_t id)
 {
-    return withEdit (e, [&] (te::Edit&) -> int
+    return withEdit (e, [&] (te::Edit& ed) -> int
     {
-        auto* c = e->clip (id);
+        auto it = e->clipState.models.find (id);
 
-        if (c == nullptr)
+        if (it == e->clipState.models.end())
             return ENGINE_ERR_BAD_ARG;
 
-        c->removeFromParent();
-        e->clipIds.erase (id);
+        const auto trackId = it->second.track;
+        engine::removeSegments (ed, e->clipState.segments[id]);
+        e->clipState.segments.erase (id);
+        e->clipState.models.erase (it);
+
+        if (auto* t = e->track (trackId))
+            e->restack (*t, trackId, e->clipState);
+
         return ENGINE_OK;
     });
 }
@@ -1134,6 +1477,80 @@ int engine_input_status (engine_t* e, char* out, int32_t out_len)
 }
 
 //==============================================================================
+int engine_set_record_folder (engine_t* e, const char* dir)
+{
+    const juce::String d (juce::CharPointer_UTF8 (dir != nullptr ? dir : ""));
+
+    if (d.isNotEmpty() && ! (juce::File::isAbsolutePath (d) && juce::File (d).isDirectory()))
+        return ENGINE_ERR_BAD_ARG;
+
+    return onMessageThread (e, [&]() -> int
+    {
+        e->behaviour->recordFolder = d.isEmpty() ? juce::File() : juce::File (d);
+        return ENGINE_OK;
+    });
+}
+
+int engine_record (engine_t* e)
+{
+    return withEdit (e, [&] (te::Edit& ed) -> int
+    {
+        if (e->recordPass)
+            return ENGINE_OK;
+
+        if (! e->behaviour->recordFolder.isDirectory())
+        {
+            e->setError ("no record folder");
+            return ENGINE_ERR_BAD_ARG;
+        }
+
+        e->reconcileInputs();   // apply the latest arming before checking it
+        bool armed = false;
+
+        if (auto* ctx = ed.getCurrentPlaybackContext())
+            for (auto* inst : ctx->getAllInputs())
+                for (auto target : inst->getTargets())
+                    if (inst->isRecordingEnabled (target))
+                        armed = true;
+
+        if (! armed)
+        {
+            e->setError ("no armed track has a ready audio input");
+            return ENGINE_ERR_BAD_ARG;
+        }
+
+        auto& tr = ed.getTransport();
+        tr.looping = false;   // Tracktion stops a recording whenever looping changes
+        tr.record (false);
+
+        if (! tr.isRecording())
+        {
+            e->setError ("recording did not start");
+            return ENGINE_ERR;
+        }
+
+        e->startRecordPass();
+        return ENGINE_OK;
+    });
+}
+
+int engine_record_poll (engine_t* e, char* out, int32_t out_len)
+{
+    return onMessageThread (e, [&]() -> int
+    {
+        e->collectTakes();
+        auto r = writeJSON (e, e->recordStateVar(), out, out_len);
+
+        if (r == ENGINE_OK)
+        {
+            e->finishedTakes.clear();
+            e->interrupted = false;
+        }
+
+        return r;
+    });
+}
+
 int engine_play (engine_t* e)
 {
     return withEdit (e, [&] (te::Edit& ed) -> int
@@ -1149,6 +1566,7 @@ int engine_stop (engine_t* e)
     return withEdit (e, [&] (te::Edit& ed) -> int
     {
         e->wantPlaying = false;
+        e->stopRequested = e->recordPass;
         ed.getTransport().stop (false, false);
         return ENGINE_OK;
     });

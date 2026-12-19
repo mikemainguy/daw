@@ -55,7 +55,9 @@ typedef struct {
     int32_t solo;
 } engine_track_desc_t;
 
-/* An audio clip: [offset_sec, offset_sec + length_sec) of the source file, placed at start_sec. */
+/* An audio clip: [offset_sec, offset_sec + length_sec) of the source file, placed at start_sec.
+   Where clips on a track overlap, only the one with the highest (layer, id) is heard;
+   the others play where nothing above covers them. */
 typedef struct {
     int64_t     id;
     int64_t     track_id;
@@ -64,6 +66,7 @@ typedef struct {
     double      offset_sec;
     double      length_sec;
     float       gain_db;
+    int64_t     layer;    /* >= 0 */
 } engine_clip_desc_t;
 
 /* A whole project, for engine_build_edit. Tracks are in display order. */
@@ -188,6 +191,29 @@ int engine_track_set_input(engine_t*, int64_t track_id, const engine_input_desc_
 int engine_track_set_armed(engine_t*, int64_t track_id, int32_t armed);
 int engine_list_inputs(engine_t*, char* out, int32_t out_len);
 int engine_input_status(engine_t*, char* out, int32_t out_len);
+
+/* Recording (any thread, marshalled).
+
+   engine_set_record_folder names the existing directory new takes are written to
+   (the project bundle's audio/); NULL or "" clears it.
+   engine_record starts a record pass at the current position on every armed track
+   whose input is ready: 24-bit WAV at the device rate, written by Tracktion's
+   recording thread (nothing on the audio thread). Looping is switched off for the
+   pass; Go restores it. Fails with BAD_ARG when no folder is set or no armed input
+   is ready. Only audio inputs record for now; armed MIDI inputs monitor only.
+   engine_stop ends the pass, keeping what was recorded.
+   engine_record_poll writes
+     {"recording":true|false,"interrupted":true|false,
+      "takes":[{"trackId":1,"path":"/abs.wav","startSec":..,"offsetSec":..,"lengthSec":..}, ..]}
+   and hands each finished take over exactly once. "interrupted" (reported once)
+   means the last pass ended without engine_stop, e.g. because the audio device
+   went away; its takes may be lost. During a pass the engine changes no devices
+   and pauses Tracktion's MIDI hot-plug scan. The engine does not keep the
+   take as a clip: Go adds it to the model, and so to the Edit, like any clip.
+   "recording" stays true until every take of the pass has been reported. */
+int engine_set_record_folder(engine_t*, const char* dir);
+int engine_record(engine_t*);
+int engine_record_poll(engine_t*, char* out, int32_t out_len);
 
 /* Transport (any thread, marshalled). */
 int engine_play(engine_t*);

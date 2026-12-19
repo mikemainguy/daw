@@ -107,6 +107,7 @@ func main() {
 			}
 		}
 		go srv.WatchInputs(ctx, eng, 250*time.Millisecond)
+		go sess.WatchRecording(ctx, 100*time.Millisecond)
 		go func() {
 			if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				log.Printf("http: %v", err)
