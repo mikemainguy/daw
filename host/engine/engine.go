@@ -300,6 +300,49 @@ func (e *Engine) SetTempo(bpm float64, num, den int) error {
 	return e.err(C.engine_set_tempo(e.h, C.double(bpm), C.int32_t(num), C.int32_t(den)))
 }
 
+// SetMetronome sets the click (on/off, level 0.2..1, record only) and the count-in
+// bars (0..2) before recording; kept across BuildEdit.
+func (e *Engine) SetMetronome(on bool, level float64, recordOnly bool, countInBars int) error {
+	b := func(v bool) C.int32_t {
+		if v {
+			return 1
+		}
+		return 0
+	}
+	return e.err(C.engine_set_metronome(e.h, b(on), C.float(level), b(recordOnly), C.int32_t(countInBars)))
+}
+
+// Tempo is what DetectTempo found; times are seconds in the file.
+type Tempo struct {
+	BPM        float64 `json:"bpm"`
+	FirstBeat  float64 `json:"firstBeatSec"`
+	Downbeat   float64 `json:"downbeatSec"`
+	Confidence float64 `json:"confidence"` // beat strength over the average; under ~1.5 is a guess
+	// Alternatives are other plausible tempos, not double or half (often 4:3
+	// off, from triplet or swing feels).
+	Alternatives []float64 `json:"alternatives,omitempty"`
+}
+
+// DetectTempo finds one steady tempo in [offset, offset+length) of a file
+// (iss-4xcbrp1). It reads and analyzes the audio on the calling goroutine, so
+// it can take a second or two; it never touches the engine's message thread.
+// hintBPM > 0 looks only near it (a reading the user chose); 0 searches freely.
+func (e *Engine) DetectTempo(path string, offset, length float64, beatsPerBar int, hintBPM float64) (Tempo, error) {
+	cp := C.CString(path)
+	defer C.free(unsafe.Pointer(cp))
+	var out C.engine_tempo_t
+	if err := e.err(C.engine_detect_tempo(e.h, cp, C.double(offset), C.double(length), C.int32_t(beatsPerBar), C.double(hintBPM), &out)); err != nil {
+		return Tempo{}, err
+	}
+	t := Tempo{BPM: float64(out.bpm), FirstBeat: float64(out.first_beat_sec), Downbeat: float64(out.downbeat_sec), Confidence: float64(out.confidence)}
+	for _, a := range out.alternatives {
+		if a > 0 {
+			t.Alternatives = append(t.Alternatives, float64(a))
+		}
+	}
+	return t, nil
+}
+
 // AddTrack inserts a track at index among audio tracks (<0 or past the end appends).
 func (e *Engine) AddTrack(t TrackDesc, index int) error {
 	ct := ctrack(t)

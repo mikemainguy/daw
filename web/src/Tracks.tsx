@@ -70,6 +70,22 @@ export function Tracks({ project }: { project: Project }) {
         }
         const g = head.getContext("2d")!;
         g.clearRect(0, 0, w, h);
+        // Bar lines (and beats when there is room), so the music can be seen
+        // against the tempo and the click.
+        const p = session.project;
+        if (p) {
+          const beat = 60 / p.tempoBpm;
+          const beatPx = (beat / span) * w;
+          const per = p.timeSig.num;
+          for (let k = 0; k * beat <= span; k++) {
+            const isBar = k % per === 0;
+            if (!isBar && beatPx < 12 * dpr) continue;
+            g.fillStyle = isBar
+              ? "rgba(192, 202, 245, 0.16)"
+              : "rgba(192, 202, 245, 0.06)";
+            g.fillRect(Math.round(((k * beat) / span) * w), 0, 1, h);
+          }
+        }
         if (f?.hasEdit) {
           const x = Math.round((f.positionSec / span) * w);
           g.fillStyle = PLAYHEAD;

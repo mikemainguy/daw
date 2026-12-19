@@ -202,6 +202,13 @@ int engine_build_edit(engine_t*, const engine_edit_desc_t*);
 int engine_set_tempo(engine_t*, double bpm, int32_t time_sig_num, int32_t time_sig_den);
 int engine_set_master_gain_db(engine_t*, float db);
 
+/* The metronome (iss-0d1wgr6): Tracktion's click on the main output, after the
+ * master meter and never in takes. level is 0.2..1 (Tracktion's range);
+ * record_only plays it only while recording; count_in_bars (0..2) is played
+ * before a recording starts, whether or not the click is on. Kept across
+ * engine_build_edit. */
+int engine_set_metronome(engine_t*, int32_t on, float level, int32_t record_only, int32_t count_in_bars);
+
 /* index: position among audio tracks; < 0 or past the end appends. */
 int engine_track_add(engine_t*, const engine_track_desc_t*, int32_t index);
 int engine_track_remove(engine_t*, int64_t track_id);
@@ -310,6 +317,22 @@ int engine_audio_file_info(engine_t*, const char* path, engine_audio_info_t* out
  * Returns number of bins written (>=0) or an error. */
 int engine_get_peaks(engine_t*, const char* path, int32_t samples_per_bin,
                      float* out, int32_t max_bins, int32_t* out_num_channels);
+
+/* Tempo detection (iss-4xcbrp1; any non-audio thread, may take a second or two):
+ * one steady tempo for [offset_sec, offset_sec+length_sec) of a file, at
+ * beats_per_bar beats a bar. Times are seconds in the file. hint_bpm > 0 looks
+ * only within 4% of it (to get the beats and downbeat for a reading the user
+ * chose, such as double time); 0 searches 60..200 BPM. */
+typedef struct {
+    double bpm;
+    double first_beat_sec;  /* the first beat at or after offset_sec */
+    double downbeat_sec;    /* the first beat that starts a bar */
+    double confidence;      /* beat strength over the average; under ~1.5 is a guess */
+    double alternatives[2]; /* other plausible tempos (not double or half), 0 if none */
+} engine_tempo_t;
+
+int engine_detect_tempo(engine_t*, const char* path, double offset_sec, double length_sec,
+                        int32_t beats_per_bar, double hint_bpm, engine_tempo_t* out);
 
 #ifdef __cplusplus
 }

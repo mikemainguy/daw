@@ -68,10 +68,19 @@ export type Project = {
   tempoBpm: number;
   timeSig: { num: number; den: number };
   master: { gainDb: number };
+  /** the click and count-in; level 0.2..1 (absent: 0.6), countInBars 0..2 */
+  metronome?: Metronome;
   tracks: Track[];
   nextId: number;
   /** device override for this project; absent: the user's default applies */
   audio?: AudioPref | null;
+};
+
+export type Metronome = {
+  on?: boolean;
+  level?: number;
+  recordOnly?: boolean;
+  countInBars?: number;
 };
 
 /** A device preference; empty fields defer to the next level (project → user → system). */
@@ -180,6 +189,18 @@ export type Result = {
   error?: string;
   trackId?: number;
   clipId?: number;
+  /** detectTempo's answer, on the timeline */
+  tempo?: TempoResult;
+};
+
+export type TempoResult = {
+  clipId: number;
+  bpm: number;
+  /** other readings worth offering (not double or half) */
+  alternatives?: number[];
+  /** a bar starts here (timeline seconds) */
+  downbeat: number;
+  confidence: number;
 };
 
 let gestureSeq = 0;
@@ -253,6 +274,12 @@ export type Command =
   // global
   | { type: "setTempo"; bpm?: number; num?: number; den?: number }
   | ({ type: "setMaster"; gainDb: number } & Gesture)
+  /** find a clip's tempo (not an edit); bpm: look only near it */
+  | { type: "detectTempo"; clipId: number; bpm?: number }
+  /** set the tempo; with a downbeat, move every clip so it lands on a bar line */
+  | { type: "setTempoFromAudio"; bpm: number; downbeat?: number }
+  /** the click and count-in (an edit: undoable, saved) */
+  | ({ type: "setMetronome"; metronome: Metronome } & Gesture)
   | { type: "setProjectAudio"; audio?: AudioPref }
   | { type: "loop"; on: boolean }
   // transport & housekeeping (not part of the model)

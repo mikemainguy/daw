@@ -13,6 +13,7 @@
 #include "engine_c_api.h"
 #include "coreaudio_inputs.h"
 #include "effects.h"
+#include "tempo.h"
 
 #include <algorithm>
 #include <array>
@@ -914,9 +915,29 @@ struct engine : private juce::Timer, private te::TransportControl::Listener
         for (auto& [id, tap] : newTrackTaps)
             attachTrackMeter (id, tap);
 
+        applyMetronome (*edit);
         edit->getTransport().addListener (this);
         edit->getTransport().ensureContextAllocated();
         meteredContext = edit->getCurrentPlaybackContext();
+    }
+
+    // ---- metronome (message thread) ------------------------------------------
+    struct Metronome
+    {
+        bool on = false, recordOnly = false;
+        float level = 0.6f;
+        int countInBars = 0;
+    } metronome;
+
+    void applyMetronome (te::Edit& ed)
+    {
+        ed.clickTrackEnabled = metronome.on;
+        ed.clickTrackRecordingOnly = metronome.recordOnly;
+        ed.clickTrackEmphasiseBars = true;
+        ed.setClickTrackVolume (metronome.level);
+        ed.setCountInMode (metronome.countInBars >= 2 ? te::Edit::CountIn::twoBar
+                           : metronome.countInBars == 1 ? te::Edit::CountIn::oneBar
+                                                        : te::Edit::CountIn::none);
     }
 
     // ---- ID lookups (message thread) -----------------------------------------
@@ -1415,6 +1436,22 @@ int engine_set_tempo (engine_t* e, double bpm, int32_t num, int32_t den)
     return withEdit (e, [&] (te::Edit& ed) -> int
     {
         engine::setTempo (ed, bpm, num, den);
+        return ENGINE_OK;
+    });
+}
+
+int engine_set_metronome (engine_t* e, int32_t on, float level, int32_t record_only, int32_t count_in_bars)
+{
+    if (! std::isfinite (level) || count_in_bars < 0 || count_in_bars > 2)
+        return ENGINE_ERR_BAD_ARG;
+
+    return onMessageThread (e, [&]() -> int
+    {
+        e->metronome = { on != 0, record_only != 0, juce::jlimit (0.2f, 1.0f, level), (int) count_in_bars };
+
+        if (e->edit != nullptr)
+            e->applyMetronome (*e->edit);
+
         return ENGINE_OK;
     });
 }
@@ -2395,6 +2432,46 @@ int engine_audio_file_info (engine_t* e, const char* path, engine_audio_info_t* 
         out->num_channels = (int32_t) reader->numChannels;
         out->num_frames = reader->lengthInSamples;
         out->length_sec = (double) reader->lengthInSamples / reader->sampleRate;
+        return ENGINE_OK;
+    }
+    catch (const std::exception& ex)
+    {
+        e->setError (ex.what());
+        return ENGINE_ERR;
+    }
+}
+
+int engine_detect_tempo (engine_t* e, const char* path, double offset_sec, double length_sec,
+                         int32_t beats_per_bar, double hint_bpm, engine_tempo_t* out)
+{
+    if (e == nullptr || path == nullptr || out == nullptr || ! std::isfinite (offset_sec)
+        || ! (length_sec > 0) || beats_per_bar < 1 || ! (hint_bpm == 0 || (hint_bpm >= 20 && hint_bpm <= 400)))
+        return ENGINE_ERR_BAD_ARG;
+
+    const juce::File file (juce::String::fromUTF8 (path));
+
+    try
+    {
+        std::unique_ptr<juce::AudioFormatReader> reader (e->formats.createReaderFor (file));
+
+        if (reader == nullptr)
+        {
+            e->setError ("cannot read " + file.getFullPathName().toStdString());
+            return ENGINE_ERR;
+        }
+
+        std::string err;
+        auto r = daw::tempo::detect (*reader, offset_sec, length_sec, beats_per_bar, hint_bpm, err);
+
+        if (! r)
+        {
+            e->setError (err);
+            return ENGINE_ERR;
+        }
+
+        *out = { r->bpm, r->firstBeat, r->downbeat, r->confidence, { 0, 0 } };
+        for (size_t i = 0; i < r->alternatives.size() && i < 2; ++i)
+            out->alternatives[i] = r->alternatives[i];
         return ENGINE_OK;
     }
     catch (const std::exception& ex)

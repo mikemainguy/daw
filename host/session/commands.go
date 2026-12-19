@@ -27,28 +27,31 @@ type Command struct {
 	Index   *int    `json:"index,omitempty"`
 	TrackID int64   `json:"trackId,omitempty"`
 	ClipID  int64   `json:"clipId,omitempty"`
+	// Downbeat (timeline seconds) is where a bar should start (setTempoFromAudio).
+	Downbeat *float64 `json:"downbeat,omitempty"`
 	// From and To (seconds on the timeline) pick a section (chooseTake).
 	From *float64 `json:"from,omitempty"`
 	To   *float64 `json:"to,omitempty"`
 	// EffectID names an effect (openEffectWindow).
 	EffectID int64 `json:"effectId,omitempty"`
 	// InputGain is the device's own input gain, 0..1 (setInputGain).
-	InputGain *float64         `json:"inputGain,omitempty"`
-	Source    string           `json:"source,omitempty"`
-	Start     *float64         `json:"start,omitempty"`
-	Offset    *float64         `json:"offset,omitempty"`
-	Length    *float64         `json:"length,omitempty"`
-	GainDB    *float64         `json:"gainDb,omitempty"`
-	Pan       *float64         `json:"pan,omitempty"`
-	Mute      *bool            `json:"mute,omitempty"`
-	Solo      *bool            `json:"solo,omitempty"`
-	BPM       *float64         `json:"bpm,omitempty"`
-	Num       *int             `json:"num,omitempty"`
-	Den       *int             `json:"den,omitempty"`
-	On        bool             `json:"on,omitempty"`
-	Audio     *project.Audio   `json:"audio,omitempty"`
-	Input     *project.Input   `json:"input,omitempty"`
-	Effects   []project.Effect `json:"effects,omitempty"`
+	InputGain *float64           `json:"inputGain,omitempty"`
+	Source    string             `json:"source,omitempty"`
+	Start     *float64           `json:"start,omitempty"`
+	Offset    *float64           `json:"offset,omitempty"`
+	Length    *float64           `json:"length,omitempty"`
+	GainDB    *float64           `json:"gainDb,omitempty"`
+	Pan       *float64           `json:"pan,omitempty"`
+	Mute      *bool              `json:"mute,omitempty"`
+	Solo      *bool              `json:"solo,omitempty"`
+	BPM       *float64           `json:"bpm,omitempty"`
+	Num       *int               `json:"num,omitempty"`
+	Den       *int               `json:"den,omitempty"`
+	On        bool               `json:"on,omitempty"`
+	Audio     *project.Audio     `json:"audio,omitempty"`
+	Input     *project.Input     `json:"input,omitempty"`
+	Effects   []project.Effect   `json:"effects,omitempty"`
+	Metronome *project.Metronome `json:"metronome,omitempty"`
 }
 
 type editFunc func(s *Session, p *project.Project, c Command) (Result, error)
@@ -254,6 +257,26 @@ var edits = map[string]editFunc{
 		set(&p.TempoBPM, c.BPM)
 		set(&p.TimeSig.Num, c.Num)
 		set(&p.TimeSig.Den, c.Den)
+		return Result{}, nil
+	},
+	// setTempoFromAudio {bpm, downbeat?}: a detected tempo (iss-4xcbrp1); with a
+	// downbeat, every clip moves (by less than a bar) so it falls on a bar line.
+	"setTempoFromAudio": func(_ *Session, p *project.Project, c Command) (Result, error) {
+		if c.BPM == nil || !(*c.BPM >= project.MinTempo && *c.BPM <= project.MaxTempo) {
+			return Result{}, fmt.Errorf("setTempoFromAudio: bpm %v..%v required", project.MinTempo, project.MaxTempo)
+		}
+		if c.Downbeat != nil && (math.IsNaN(*c.Downbeat) || math.IsInf(*c.Downbeat, 0)) {
+			return Result{}, fmt.Errorf("setTempoFromAudio: bad downbeat")
+		}
+		alignToBars(p, *c.BPM, c.Downbeat)
+		return Result{}, nil
+	},
+	// setMetronome {metronome}: the click and count-in (iss-0d1wgr6)
+	"setMetronome": func(_ *Session, p *project.Project, c Command) (Result, error) {
+		if c.Metronome == nil {
+			return Result{}, fmt.Errorf("setMetronome: metronome required")
+		}
+		p.Metronome = *c.Metronome
 		return Result{}, nil
 	},
 	// setMaster {gainDb}

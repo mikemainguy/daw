@@ -1485,7 +1485,7 @@ func TestCompCrossfade(t *testing.T) {
 		Tracks: []TrackDesc{{ID: 1}, {ID: 2}},
 		Clips: []ClipDesc{
 			{ID: 10, TrackID: 1, Path: a, LengthSec: 4},
-			{ID: 11, TrackID: 1, Path: b, LengthSec: 4},                                           // take 2 on top
+			{ID: 11, TrackID: 1, Path: b, LengthSec: 4},                                              // take 2 on top
 			{ID: 12, TrackID: 1, Path: a, StartSec: 1.53, OffsetSec: 1.53, LengthSec: 1, Layer: 100}, // take 1 comped in
 		}}))
 	must(t, eng.SetTrackInput(2, InputDesc{Kind: InputAudio, Device: loop.Device, FirstChannel: 0, NumChannels: 1, Monitor: MonitorOff}))
@@ -1535,5 +1535,92 @@ func TestCompCrossfade(t *testing.T) {
 		if worst > limit {
 			t.Errorf("the cut at %.2f s clicks: step %.3f", cut, worst)
 		}
+	}
+}
+
+// Acceptance (iss-0d1wgr6): with the click on, a recording starts after a
+// 1-bar count-in (the playhead starts before 0) and the click is heard on every
+// beat. It plays on the main output only, so here it comes back through
+// BlackHole; a take of a real input would not contain it. With the click off,
+// nothing is heard.
+func TestMetronomeClick(t *testing.T) {
+	before, err := eng.CurrentDevice()
+	must(t, err)
+	ins, err := eng.Inputs()
+	must(t, err)
+	var loop AudioInput
+	for _, a := range ins.Audio {
+		if strings.HasPrefix(a.Device, "BlackHole") && loop.Device == "" {
+			loop = a
+		}
+	}
+	if loop.Device == "" || before.Type != "CoreAudio" {
+		t.Skip("needs BlackHole")
+	}
+	defer func() {
+		must(t, eng.SetMetronome(false, 0.6, false, 0))
+		must(t, eng.OpenDevice(DeviceSetup{Type: before.Type, Input: before.Input, Output: before.Output, BufferSize: 128}))
+	}()
+	must(t, eng.OpenDevice(DeviceSetup{Type: "CoreAudio", Input: loop.Device, Output: loop.Device, BufferSize: 128}))
+	must(t, eng.BuildEdit(EditDesc{TempoBPM: 120, TimeSigNum: 4, TimeSigDen: 4, Tracks: []TrackDesc{{ID: 1}}}))
+	must(t, eng.SetTrackInput(1, InputDesc{Kind: InputAudio, Device: loop.Device, FirstChannel: 0, NumChannels: 1, Monitor: MonitorOff}))
+	waitInput(t, 1, "ready", 3*time.Second)
+	must(t, eng.SetTrackArmed(1, true))
+	must(t, eng.SetRecordFolder(t.TempDir()))
+
+	pass := func(on bool, countIn int, secs float64) (Take, float64) {
+		t.Helper()
+		must(t, eng.SetMetronome(on, 1, false, countIn))
+		must(t, eng.SetPosition(0))
+		time.Sleep(300 * time.Millisecond)
+		startPass(t)
+		time.Sleep(50 * time.Millisecond)
+		var m Meters
+		if err := eng.ReadMeters(&m); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Duration((secs + float64(countIn)*2) * float64(time.Second)))
+		must(t, eng.Stop())
+		takes := collectTakes(t)
+		if len(takes) != 1 {
+			t.Fatalf("got %d takes", len(takes))
+		}
+		return takes[0], m.PositionSec
+	}
+
+	tk, pos := pass(true, 1, 2.3)
+	t.Logf("50 ms after record: playhead %.2f s", pos)
+	if pos > -1.5 {
+		t.Fatalf("no count-in: the playhead was at %.2f s just after record", pos)
+	}
+	x, sr := readWavCh0(t, tk.Path)
+	// Click onsets: where the level jumps after 100 ms of quiet.
+	var onsets []float64
+	last := -1.0
+	for i, v := range x {
+		at := tk.Start + float64(i)/sr
+		if math.Abs(v) > 0.05 && at-last > 0.2 {
+			onsets = append(onsets, at)
+		}
+		if math.Abs(v) > 0.05 {
+			last = at
+		}
+	}
+	t.Logf("click onsets (s): %.3f", onsets)
+	if len(onsets) < 4 {
+		t.Fatalf("heard %d clicks in %.1f s, want one per beat", len(onsets), tk.Length)
+	}
+	for i := 1; i < len(onsets); i++ {
+		if d := onsets[i] - onsets[i-1]; math.Abs(d-0.5) > 0.02 {
+			t.Fatalf("clicks %.3f s apart, want 0.5 (120 BPM)", d)
+		}
+	}
+
+	tk, pos = pass(false, 0, 1.5)
+	if pos < -0.1 {
+		t.Fatalf("count-in 0 still counted in (playhead %.2f)", pos)
+	}
+	if p := filePeak(t, tk.Path); p > 0.01 {
+		t.Fatalf("click off but the output peaked at %.3f", p)
 	}
 }

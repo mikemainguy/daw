@@ -9,6 +9,9 @@
   "master": {
     "gainDb": -3
   },
+  "metronome": {
+    "countInBars": 1
+  },
   "tracks": [
     {
       "id": 1,

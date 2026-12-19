@@ -27,16 +27,38 @@ const (
 )
 
 type Project struct {
-	SchemaVersion int     `json:"schemaVersion"`
-	Name          string  `json:"name"`
-	TempoBPM      float64 `json:"tempoBpm"`
-	TimeSig       TimeSig `json:"timeSig"`
-	Master        Master  `json:"master"`
-	Tracks        []Track `json:"tracks"` // display order
-	NextID        int64   `json:"nextId"`
+	SchemaVersion int       `json:"schemaVersion"`
+	Name          string    `json:"name"`
+	TempoBPM      float64   `json:"tempoBpm"`
+	TimeSig       TimeSig   `json:"timeSig"`
+	Master        Master    `json:"master"`
+	Metronome     Metronome `json:"metronome"`
+	Tracks        []Track   `json:"tracks"` // display order
+	NextID        int64     `json:"nextId"`
 	// Audio overrides the user's default device settings for this project,
 	// field by field; nil (or an empty field) means "use my default".
 	Audio *Audio `json:"audio,omitempty"`
+}
+
+// Metronome is the project's click (iss-0d1wgr6): on the main output, never in
+// takes. Level is 0.2..1 (0 means the default, DefaultClickLevel). CountInBars
+// (0..2) plays before every recording, click on or not.
+type Metronome struct {
+	On          bool    `json:"on,omitempty"`
+	Level       float64 `json:"level,omitempty"`
+	RecordOnly  bool    `json:"recordOnly,omitempty"`
+	CountInBars int     `json:"countInBars,omitempty"`
+}
+
+// DefaultClickLevel is the click level of a project that has not set one.
+const DefaultClickLevel = 0.6
+
+// ClickLevel is the level to play: Level, or the default when unset.
+func (m Metronome) ClickLevel() float64 {
+	if m.Level == 0 {
+		return DefaultClickLevel
+	}
+	return m.Level
 }
 
 // Audio is a device preference. Every field is optional: an empty one defers to
@@ -188,6 +210,7 @@ func New(name string) *Project {
 		Name:          name,
 		TempoBPM:      120,
 		TimeSig:       TimeSig{4, 4},
+		Metronome:     Metronome{CountInBars: 1}, // que-3knd5de: a 1-bar count-in
 		Tracks:        []Track{},
 		NextID:        1,
 	}
@@ -310,6 +333,9 @@ func (p *Project) Validate() error {
 	}
 	if !inRange(p.Master.GainDB, MinGainDB, MaxTrackGainDB) {
 		bad("master gain %v dB out of range", p.Master.GainDB)
+	}
+	if m := p.Metronome; m.Level != 0 && !inRange(m.Level, 0.2, 1) || m.CountInBars < 0 || m.CountInBars > 2 {
+		bad("metronome level %v or count-in %d bars out of range", m.Level, m.CountInBars)
 	}
 
 	ids := map[int64]string{}

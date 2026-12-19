@@ -14,23 +14,27 @@ import (
 	"sync"
 
 	"daw/engine"
+	"daw/project"
 )
 
 // Engine mirrors the real shim's semantics (IDs chosen by the caller, index
 // among audio tracks, removing a track removes its clips) so tests can check
 // that the engine always ends up holding exactly the model.
 type Engine struct {
-	Plugins    []string                     // descriptions given to SetPlugins; a plugin effect's type is engine.PluginPrefix+desc
-	Windows    map[int64]map[string]float64 // open plugin windows: effect id -> their values
-	InputGains map[int64]float64            // SetTrackInputGain, by track
-	Order      []int64
-	Tracks     map[int64]engine.TrackDesc
-	Clips      map[int64]engine.ClipDesc
-	Tempo      [3]float64
-	Master     float32
-	Loop       [2]float64
-	Calls      []string
-	FailOn     string // method name that returns an error
+	Plugins     []string                     // descriptions given to SetPlugins; a plugin effect's type is engine.PluginPrefix+desc
+	Windows     map[int64]map[string]float64 // open plugin windows: effect id -> their values
+	InputGains  map[int64]float64            // SetTrackInputGain, by track
+	Metronome   project.Metronome            // the last SetMetronome (Level is what was sent)
+	TempoResult *engine.Tempo                // what DetectTempo answers
+	TempoCall   []any                        // DetectTempo's last arguments
+	Order       []int64
+	Tracks      map[int64]engine.TrackDesc
+	Clips       map[int64]engine.ClipDesc
+	Tempo       [3]float64
+	Master      float32
+	Loop        [2]float64
+	Calls       []string
+	FailOn      string // method name that returns an error
 	// Inputs and Armed mirror the shim's per-track input wishes.
 	Inputs map[int64]engine.InputDesc
 	Armed  map[int64]bool
@@ -103,6 +107,12 @@ func (f *Engine) SetTempo(bpm float64, num, den int) error {
 	defer f.mu.Unlock()
 	f.Tempo = [3]float64{bpm, float64(num), float64(den)}
 	return f.call("SetTempo")
+}
+func (f *Engine) SetMetronome(on bool, level float64, recordOnly bool, countInBars int) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.Metronome = project.Metronome{On: on, Level: level, RecordOnly: recordOnly, CountInBars: countInBars}
+	return f.call("SetMetronome")
 }
 func (f *Engine) SetMasterGainDB(db float32) error {
 	f.Master = db
@@ -257,6 +267,18 @@ func (f *Engine) OpenEffectWindow(id int64) error {
 		}
 	}
 	return engine.ErrBadArg
+}
+
+// DetectTempo returns TempoResult (times in the file), or an error if unset;
+// it records the last call's arguments in TempoCall.
+func (f *Engine) DetectTempo(path string, offset, length float64, beatsPerBar int, hint float64) (engine.Tempo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.TempoCall = []any{path, offset, length, beatsPerBar, hint}
+	if f.TempoResult == nil {
+		return engine.Tempo{}, engine.ErrBadArg
+	}
+	return *f.TempoResult, nil
 }
 
 // SetTrackInputGain records the device gain set for a track with an audio input.

@@ -173,3 +173,24 @@ button.link { background: none; border: none; padding: 0; color: var(--muted); t
 .takesbtn { font-size: 11px; height: 20px; padding: 0 6px; white-space: nowrap; flex: none; }
 .takename .when { color: var(--muted, #8089a8); margin-left: 6px; }
 .takesbtn.open { background: #3d59a1; }
+/* metronome and tempo (iss-0d1wgr6) */
+.tempo input.bpm { width: 52px; background: transparent; border: 1px solid transparent; color: var(--text); font: inherit; text-align: right; padding: 2px 4px; border-radius: 4px; }
+.tempo input.bpm:hover, .tempo input.bpm:focus { border-color: var(--border); background: #0f1218; }
+.metro { position: relative; display: flex; }
+.metro .click { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+.metro .click.on { background: #3d59a1; color: #fff; }
+.metro .metro-more { border-top-left-radius: 0; border-bottom-left-radius: 0; border-left: none; padding: 0 6px; }
+.metro-pop { position: absolute; top: calc(100% + 6px); left: 0; z-index: 6; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; width: 220px; box-shadow: 0 8px 24px rgba(0,0,0,.4); font-size: 12px; }
+.metro-pop label { display: flex; align-items: center; gap: 8px; }
+.metro-pop input[type=range] { flex: 1; }
+.metro-pop .hint { margin: 0; color: var(--muted); font-size: 11px; }
+.tempo .detect { margin-left: 6px; font-size: 11px; padding: 2px 6px; }
+.tempo-dialog { width: min(560px, 92vw); display: flex; flex-direction: column; gap: 12px; }
+.tempo-dialog .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; }
+.tempo-dialog .row.end { justify-content: flex-end; }
+.tempo-dialog select { max-width: 380px; }
+.tempo-big { font-size: 32px; font-weight: 600; }
+.tempo-big .muted { font-size: 14px; font-weight: 400; }
+.tempo-dialog .readings button.on { background: #3d59a1; color: #fff; }
+.tempo-dialog .primary { background: #3d59a1; color: #fff; }
+.tempo-dialog .error { color: #f7768e; margin: 0; }

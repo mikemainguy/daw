@@ -1,3 +1,4 @@
+import { MetronomeControls, TempoField } from "./Metronome";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { AudioSettings } from "./AudioSettings";
 import { Meters } from "./Meters";
@@ -89,6 +90,11 @@ export function App() {
       if (e.code === "KeyR" && !e.metaKey && !e.ctrlKey) {
         e.preventDefault();
         if (!session.info?.recording) session.send({ type: "record" });
+      } else if (e.code === "KeyK" && !e.metaKey && !e.ctrlKey) {
+        e.preventDefault();
+        const p = session.project;
+        if (p && !session.info?.recording)
+          session.send({ type: "setMetronome", metronome: { ...p.metronome, on: !p.metronome?.on } });
       } else if (e.code === "Space") {
         e.preventDefault();
         session.send({ type: session.frame?.playing ? "stop" : "play" });
@@ -203,9 +209,8 @@ export function App() {
           <LiveText read={readPosition} />
           {hasAudio && <span className="len"> / {fmtTime(length)}</span>}
         </div>
-        <div className="tempo">
-          {project ? `${project.tempoBpm} bpm ${project.timeSig.num}/${project.timeSig.den}` : ""}
-        </div>
+        {project && <TempoField project={project} />}
+        {project && <MetronomeControls project={project} />}
         <button onClick={() => session.send({ type: "addTrack" })}>+ Track</button>
         <label className="gain">
           Master

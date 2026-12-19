@@ -38,6 +38,7 @@ import (
 type Engine interface {
 	BuildEdit(engine.EditDesc) error
 	SetTempo(bpm float64, num, den int) error
+	SetMetronome(on bool, level float64, recordOnly bool, countInBars int) error
 	SetMasterGainDB(db float32) error
 	AddTrack(t engine.TrackDesc, index int) error
 	RemoveTrack(id int64) error
@@ -49,6 +50,7 @@ type Engine interface {
 	SetLoopRange(startSec, endSec float64) error
 	SetLooping(on bool) error
 	AudioFileInfo(path string) (engine.AudioInfo, error)
+	DetectTempo(path string, offset, length float64, beatsPerBar int, hintBPM float64) (engine.Tempo, error)
 	SetTrackInput(trackID int64, d engine.InputDesc) error
 	SetTrackArmed(trackID int64, armed bool) error
 	SetRecordFolder(dir string) error
@@ -261,8 +263,18 @@ func (s *Session) SourcePath(source string) (string, error) {
 
 // Result is what a command returns to its sender.
 type Result struct {
-	TrackID int64 `json:"trackId,omitempty"` // a track the command created
-	ClipID  int64 `json:"clipId,omitempty"`  // a clip the command created
+	TrackID int64        `json:"trackId,omitempty"` // a track the command created
+	ClipID  int64        `json:"clipId,omitempty"`  // a clip the command created
+	Tempo   *TempoResult `json:"tempo,omitempty"`   // detectTempo
+}
+
+// TempoResult is detectTempo's answer, on the project timeline.
+type TempoResult struct {
+	ClipID       int64     `json:"clipId"`
+	BPM          float64   `json:"bpm"`
+	Alternatives []float64 `json:"alternatives,omitempty"` // other readings, not ×2 or ÷2
+	Downbeat     float64   `json:"downbeat"`               // a bar starts here (timeline seconds)
+	Confidence   float64   `json:"confidence"`
 }
 
 // ErrUnknownCommand is returned for a command type the session does not handle.
@@ -282,6 +294,9 @@ var whileRecording = map[string]bool{
 
 // Apply runs one command. Edits that fail change nothing.
 func (s *Session) Apply(c Command) (Result, error) {
+	if c.Type == "detectTempo" { // reads and analyzes audio: not under the lock
+		return s.detectTempo(c)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.info.Recording && !whileRecording[c.Type] {
@@ -644,7 +659,14 @@ func (s *Session) buildEdit(p *project.Project, dir string) error {
 	if err := s.eng.BuildEdit(s.editDesc(p, dir)); err != nil {
 		return err
 	}
+	if err := setMetronome(s.eng, p.Metronome); err != nil {
+		return err
+	}
 	return s.applyInputs(p)
+}
+
+func setMetronome(e Engine, m project.Metronome) error {
+	return e.SetMetronome(m.On, m.ClickLevel(), m.RecordOnly, m.CountInBars)
 }
 
 // applyInputs sends every track's input and arm state.
