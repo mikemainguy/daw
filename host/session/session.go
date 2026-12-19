@@ -56,6 +56,8 @@ type Engine interface {
 	EffectTypes() ([]engine.EffectType, error)
 	SetPlugins(descs []string) error
 	EffectStates() (map[int64]string, error)
+	OpenEffectWindow(effectID int64) error
+	EffectWindowValues() (map[int64]map[string]float64, error)
 }
 
 // Info is the session-level state clients show besides the project itself.
@@ -129,7 +131,9 @@ type Session struct {
 	autoTimer  *time.Timer                     // a pending autosave
 	statePath  string                          // remembers the open bundle across restarts
 	repairTake func(path string) (bool, error) // project.RepairWAV; tests swap it
-	inputDevs  []string
+	// Plugin windows (windows.go): the undo gesture of each effect's window.
+	windowGestures map[int64]*windowGesture
+	inputDevs      []string
 
 	armed map[int64]bool
 	// The output is the computer's own speakers, where auto monitoring of audio
@@ -269,7 +273,8 @@ var ErrRecording = errors.New("not while recording")
 // rebuilds the engine's graph, moves the timeline or changes inputs.
 var whileRecording = map[string]bool{
 	"record": true, "saveProject": true, "setTrack": true, "setMaster": true, "renameProject": true,
-	"setTrackEffects": true, // values and bypass only; see setTrackEffects
+	"setTrackEffects":  true, // values and bypass only; see setTrackEffects
+	"openEffectWindow": true,
 }
 
 // Apply runs one command. Edits that fail change nothing.
@@ -303,6 +308,8 @@ func (s *Session) Apply(c Command) (Result, error) {
 		return Result{}, nil
 	case "armTrack":
 		return Result{}, s.arm(c.TrackID, c.On)
+	case "openEffectWindow":
+		return Result{}, s.eng.OpenEffectWindow(c.EffectID)
 	case "undo":
 		return Result{}, s.travel(&s.undo, &s.redo, "undo")
 	case "redo":

@@ -80,7 +80,10 @@ int engine_effect_types(engine_t*, char* out, int32_t out_len);
    calling (main) thread, instantiates one plugin and writes
      {"identifier":..,"file":"AudioUnit:Effects/..","name":..,"manufacturer":..,"format":..,"version":..,
       "category":..,"inputs":2,"outputs":2,"desc":"<PLUGIN .../>",
-      "params":[{"id":"0","name":"Dry/Wet","default":0.5,"steps":0,"label":"%"}, ..]}
+      "params":[{"id":"0","name":"Dry/Wet","default":0.5,"steps":0,"label":"%",
+                 "texts":["0 %", .., "100 %"]}, ..]}
+   texts are the plugin's own display of the parameter across its range: every
+   step of a discrete parameter, else 101 evenly spaced values.
    or, on ENGINE_ERR, the reason as plain text. Needs no engine_t.
 
    engine_set_plugins adds scanned plugins: a JSON array of their "desc" strings.
@@ -93,6 +96,16 @@ int engine_list_plugins(engine_t*, char* out, int32_t out_len);
 int engine_scan_plugin(const char* format, const char* identifier, char* out, int32_t out_len);
 int engine_set_plugins(engine_t*, const char* json);
 int engine_effect_states(engine_t*, char* out, int32_t out_len);
+
+/* The plugin's own window (iss-62bmy23), on this Mac's screen.
+   engine_effect_open_window opens (or raises) a plugin effect's editor window;
+   a plugin with no editor gets a generic one. The window closes itself when its
+   effect or track is removed, and all close when the edit is rebuilt.
+   engine_effect_window_values writes the parameter values of every effect whose
+   window is open, for the host to follow changes made there:
+     {"<effect id>": {"<param id>": 0..1, ..}, ..}  */
+int engine_effect_open_window(engine_t*, int64_t effect_id);
+int engine_effect_window_values(engine_t*, char* out, int32_t out_len);
 
 /* An audio clip: [offset_sec, offset_sec + length_sec) of the source file, placed at start_sec.
    Where clips on a track overlap, only the one with the highest (layer, id) is heard;

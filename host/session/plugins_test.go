@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"testing"
+	"time"
 
 	"daw/engine"
 	"daw/internal/fakeengine"
@@ -69,3 +70,54 @@ func TestPluginEffects(t *testing.T) {
 }
 
 func itoa(n int64) string { return strconv.FormatInt(n, 10) }
+
+// TestEffectWindow (iss-62bmy23): knobs turned in a plugin's own window reach
+// the model as one undo step per burst; undo puts them back without the poll
+// undoing the undo; a removed effect's window closes.
+func TestEffectWindow(t *testing.T) {
+	s, f, c := newSession(t)
+	lp := fakeengine.Plugin("AudioUnit-Lowpass", "AULowpass", "Cutoff", "Resonance")
+	must(t, s.SetPlugins([]engine.ScannedPlugin{lp}))
+	tr := apply(t, s, Command{Type: "addTrack"}).TrackID
+	apply(t, s, Command{Type: "setTrackEffects", TrackID: tr, Effects: []project.Effect{{Type: engine.PluginPrefix + lp.Identifier}}})
+	got, _ := s.model.Track(tr)
+	id := got.Effects[0].ID
+	if _, err := s.Apply(Command{Type: "openEffectWindow", EffectID: 999}); err == nil {
+		t.Fatal("opened a window for no effect")
+	}
+	apply(t, s, Command{Type: "openEffectWindow", EffectID: id})
+
+	now := time.Now()
+	must(t, s.pollEffectWindows(now)) // nothing turned yet
+	if s.info.UndoLabel != "Set Track Effects" {
+		t.Fatalf("an untouched window made an edit: %q", s.info.UndoLabel)
+	}
+	for i, v := range []float64{0.4, 0.3, 0.2} { // one turn of the cutoff knob
+		f.SetWindowValue(id, "0", v)
+		must(t, s.pollEffectWindows(now.Add(time.Duration(i)*250*time.Millisecond)))
+	}
+	f.SetWindowValue(id, "1", 0.9) // later, the resonance
+	must(t, s.pollEffectWindows(now.Add(3*time.Second)))
+	got, _ = s.model.Track(tr)
+	if p := got.Effects[0].Params; p["0"] != 0.2 || p["1"] != 0.9 || s.info.UndoLabel != "Edit AULowpass" {
+		t.Fatalf("params %v, undo %q", p, s.info.UndoLabel)
+	}
+	checkAll(t, s, f, c)
+
+	apply(t, s, Command{Type: "undo"}) // the resonance
+	must(t, s.pollEffectWindows(now.Add(4*time.Second)))
+	got, _ = s.model.Track(tr)
+	if p := got.Effects[0].Params; p["0"] != 0.2 || p["1"] != 0.5 {
+		t.Fatalf("after one undo: %v", p)
+	}
+	apply(t, s, Command{Type: "undo"}) // the whole cutoff turn
+	got, _ = s.model.Track(tr)
+	if p := got.Effects[0].Params; p["0"] != 0.5 {
+		t.Fatalf("after two undos: %v", p)
+	}
+
+	apply(t, s, Command{Type: "setTrackEffects", TrackID: tr, Effects: []project.Effect{}})
+	if len(f.Windows) != 0 {
+		t.Fatal("the removed effect's window stayed open")
+	}
+}

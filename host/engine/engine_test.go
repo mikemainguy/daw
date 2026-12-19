@@ -1213,6 +1213,24 @@ func TestAUEffect(t *testing.T) {
 	if filtered > dry-30 || math.Abs(float64(bypassed-dry)) > 1.5 {
 		t.Fatal("the lowpass should cut the tone by 30 dB or more, and bypass restore it")
 	}
+	// Reshaping the chain re-prepares the plugin, and AULowpass resets its
+	// parameters then: the engine must put the cutoff back.
+	fx.Bypass = false
+	must(t, eng.SetTrack(TrackDesc{ID: 1, Effects: []EffectDesc{fx, {ID: 20, Type: "eq"}}}))
+	if reshaped := level(t, 600*time.Millisecond, 300*time.Millisecond); reshaped > dry-30 {
+		t.Fatalf("after adding an EQ: %.1f dB, want the cutoff kept (dry %.1f)", reshaped, dry)
+	}
+	// A freshly built edit (a reopened project) plays with the cutoff too.
+	must(t, eng.Stop())
+	must(t, eng.BuildEdit(EditDesc{TempoBPM: 120, TimeSigNum: 4, TimeSigDen: 4, MasterGainDB: testMasterDB,
+		Tracks: []TrackDesc{{ID: 1, Effects: []EffectDesc{fx}}}, Clips: []ClipDesc{{ID: 10, TrackID: 1, Path: tone, LengthSec: 4}}}))
+	must(t, eng.SetLoopRange(0, 4))
+	must(t, eng.SetLooping(true))
+	must(t, eng.Play())
+	if rebuilt := level(t, 600*time.Millisecond, 300*time.Millisecond); rebuilt > dry-30 {
+		t.Fatalf("a rebuilt edit: %.1f dB, want the cutoff kept (dry %.1f)", rebuilt, dry)
+	}
+	fx.Bypass = true
 
 	states, err := eng.EffectStates()
 	must(t, err)
@@ -1233,4 +1251,65 @@ func TestAUEffect(t *testing.T) {
 	if err := eng.SetTrack(TrackDesc{ID: 1, Effects: []EffectDesc{{ID: 9, Type: PluginPrefix + "AudioUnit-Nope"}}}); err == nil {
 		t.Fatal("an unknown plugin was accepted")
 	}
+}
+
+// Acceptance (iss-62bmy23): a plugin's own window opens, reports its values,
+// and closes itself when its effect or its track goes, or the edit is rebuilt,
+// without crashing. The scan carries the plugin's own value texts.
+func TestAUEffectWindow(t *testing.T) {
+	const lowpass = "AudioUnit:Effects/aufx,lpas,appl"
+	sp := scanInChild(t, "AudioUnit", lowpass)
+	cut := sp.Params[0]
+	if len(cut.Texts) != 101 || cut.Texts[0] == cut.Texts[100] {
+		t.Fatalf("cutoff texts %q", cut.Texts)
+	}
+	t.Logf("%s from %q to %q", cut.Name, cut.Texts[0], cut.Texts[100])
+	must(t, eng.SetPlugins([]string{sp.Desc}))
+	typ := PluginPrefix + sp.Identifier
+	build := func() {
+		must(t, eng.BuildEdit(EditDesc{TempoBPM: 120, TimeSigNum: 4, TimeSigDen: 4, MasterGainDB: testMasterDB,
+			Tracks: []TrackDesc{{ID: 1, Effects: []EffectDesc{{ID: 7, Type: typ, Params: map[string]float64{cut.ID: 0.25}}, {ID: 8, Type: "reverb"}}}}}))
+	}
+	open := func(want bool) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			v, err := eng.EffectWindowValues()
+			must(t, err)
+			_, got := v[7]
+			if got == want {
+				if got && math.Abs(v[7][cut.ID]-0.25) > 0.01 {
+					t.Fatalf("window values %v, want cutoff 0.25", v[7])
+				}
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("window open = %v, want %v", got, want)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	build()
+	if err := eng.OpenEffectWindow(8); err == nil {
+		t.Fatal("a built-in effect has no plugin window")
+	}
+	if err := eng.OpenEffectWindow(99); err == nil {
+		t.Fatal("opened a window for no effect")
+	}
+	must(t, eng.OpenEffectWindow(7))
+	open(true)
+	must(t, eng.SetTrack(TrackDesc{ID: 1})) // effect removed
+	open(false)
+
+	must(t, eng.SetTrack(TrackDesc{ID: 1, Effects: []EffectDesc{{ID: 7, Type: typ, Params: map[string]float64{cut.ID: 0.25}}}}))
+	must(t, eng.OpenEffectWindow(7))
+	open(true)
+	must(t, eng.RemoveTrack(1)) // its track removed
+	open(false)
+
+	build()
+	must(t, eng.OpenEffectWindow(7))
+	open(true)
+	build() // the edit rebuilt (a project opened) with the window up
+	open(false)
 }

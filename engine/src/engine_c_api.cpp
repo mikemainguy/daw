@@ -281,6 +281,8 @@ struct engine : private juce::Timer, private te::TransportControl::Listener
     ~engine() override
     {
         stopTimer();
+        daw::plugins::windows().closeAll();   // they hold plugins of the edit
+        daw::fx::pending().clear();
         {
             std::lock_guard lock (editMutex);
             detachAllTrackMeters();
@@ -299,6 +301,8 @@ struct engine : private juce::Timer, private te::TransportControl::Listener
     // ---- message thread only -------------------------------------------------
     void timerCallback() override
     {
+        daw::fx::applyPending();   // plugin values waiting for their instance
+
         // Tracktion stops transports when it rebuilds devices (e.g. its first MIDI
         // scan after startup). The user's intent lives here, so resync to it.
         if (edit != nullptr && wantPlaying.load() && ! recordPass)
@@ -771,6 +775,9 @@ struct engine : private juce::Timer, private te::TransportControl::Listener
                       Clips newClips, TapPtr newMasterTap,
                       std::vector<std::pair<int64_t, TapPtr>> newTrackTaps)
     {
+        daw::plugins::windows().closeAll();   // they hold plugins of the old edit
+        if (edit != nullptr)
+            daw::fx::forgetEdit (*edit);      // so does this
         std::lock_guard lock (editMutex);
 
         if (edit != nullptr)
@@ -1226,6 +1233,8 @@ int engine_build_edit (engine_t* e, const engine_edit_desc_t* d)
         tap->setGainDb (d->master_gain_db);
 
         e->installEdit (std::move (ed), std::move (tracks), std::move (clips), std::move (tap), std::move (trackTaps));
+        daw::fx::rebuilt();
+        daw::fx::applyPending();   // instances made while wiring the new edit
         e->wantedInputs.clear();   // a new Edit may reuse track IDs; the host re-sends inputs
         e->reconcileInputs();
         return ENGINE_OK;
@@ -1624,6 +1633,7 @@ int engine_play (engine_t* e)
     {
         e->wantPlaying = true;
         ed.getTransport().play (false);
+        daw::fx::rebuilt();   // starting may prepare plugins
         return ENGINE_OK;
     });
 }
@@ -1805,6 +1815,36 @@ int engine_set_plugins (engine_t* e, const char* json)
         }
 
         return ENGINE_OK;
+    });
+}
+
+int engine_effect_open_window (engine_t* e, int64_t effect_id)
+{
+    return withEdit (e, [&] (te::Edit& ed) -> int
+    {
+        for (auto* t : te::getAudioTracks (ed))
+            for (auto* p : t->pluginList)
+                if (daw::fx::effectId (*p) == effect_id)
+                {
+                    daw::fx::applyPending();
+                    daw::plugins::windows().open (effect_id, *p);
+                    return ENGINE_OK;
+                }
+
+        e->setError ("no effect " + std::to_string (effect_id));
+        return ENGINE_ERR_BAD_ARG;
+    });
+}
+
+int engine_effect_window_values (engine_t* e, char* out, int32_t out_len)
+{
+    if (out == nullptr || out_len <= 0)
+        return ENGINE_ERR_BAD_ARG;
+
+    return onMessageThread (e, [&]() -> int
+    {
+        daw::fx::applyPending();   // what the host asked for comes before what the window says
+        return writeJSON (e, daw::plugins::windows().values(), out, out_len);
     });
 }
 
@@ -2034,6 +2074,7 @@ int engine_open_device (engine_t* e, const engine_device_setup_t* d)
             type->scanForDevices();
         }
 
+        daw::fx::rebuilt();   // a new device re-prepares every plugin
         return ENGINE_OK;
     });
 }

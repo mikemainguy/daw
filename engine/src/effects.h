@@ -243,20 +243,124 @@ inline void setValue (te::Plugin& plugin, const Param& p, float friendly)
     throw std::runtime_error (std::string ("effects: no parameter \"") + p.native + "\"");
 }
 
+using PluginValues = std::vector<std::pair<juce::String, float>>;
+
+// Tracktion keeps its own copy of each parameter (and pushes it to the plugin
+// when playback is wired up), so values go through Tracktion's parameter: its
+// id is the JUCE parameter's paramID if it has one, else its index.
+inline void setInstanceValues (te::ExternalPlugin& ext, juce::AudioPluginInstance& pi, const PluginValues& values,
+                               bool force = false)
+{
+    auto& ps = pi.getParameters();
+
+    for (auto& [key, v] : values)
+        for (int i = 0; i < ps.size(); ++i)
+        {
+            if (plugins::paramKey (*ps[i], i) != key)
+                continue;
+
+            juce::String teId (i);
+            if (auto* withId = dynamic_cast<juce::AudioProcessorParameterWithID*> (ps[i]))
+                teId = withId->paramID;
+
+            if (auto ap = ext.getAutomatableParameterByID (teId))
+            {
+                if (std::abs (ap->getCurrentValue() - v) > 1.0e-6f)
+                    ap->setParameter (v, juce::sendNotificationSync);
+                else if (force)
+                    ps[i]->setValue (v);   // the plugin may have reset under an unchanged cache
+            }
+            else if (std::abs (ps[i]->getValue() - v) > 1.0e-6f)
+                ps[i]->setValueNotifyingHost (v);   // not automatable in Tracktion
+            break;
+        }
+}
+
+// The host's values for each plugin effect. Tracktion creates a plugin's
+// instance on its own schedule (a new one starts from its saved state with its
+// defaults), and every prepare for playback (after a build, a chain reshape, a
+// device change) reinitialises an AU, which some (AULowpass) answer by resetting
+// their parameters while JUCE's cached values still show the old ones. So for a
+// while after anything that may re-prepare plugins (rebuilt()), applyPending
+// sends every value again whatever the cache says. Entries go when their
+// effect is removed.
+struct Pending
+{
+    te::Plugin::Ptr plugin;
+    PluginValues values;
+    juce::AudioPluginInstance* appliedTo = nullptr;   // the instance that has them
+};
+
+// Until when applyPending re-sends every value (see rebuilt()).
+inline juce::uint32& forceUntil()
+{
+    static juce::uint32 t = 0;
+    return t;
+}
+
+// Something may re-prepare plugins: re-send their values for the next second.
+inline void rebuilt() { forceUntil() = juce::Time::getMillisecondCounter() + 1000; }
+
+inline std::vector<Pending>& pending()
+{
+    static std::vector<Pending> p;
+    return p;
+}
+
+// Forgets the plugins of an edit about to be destroyed (they must not outlive it).
+inline void forgetEdit (te::Edit& edit)
+{
+    auto& list = pending();
+    list.erase (std::remove_if (list.begin(), list.end(), [&] (auto& p) { return &p.plugin->edit == &edit; }), list.end());
+}
+
+inline void applyPending()
+{
+    auto& list = pending();
+
+    for (auto it = list.begin(); it != list.end();)
+    {
+        auto* ext = dynamic_cast<te::ExternalPlugin*> (it->plugin.get());
+        auto* pi = ext != nullptr ? ext->getAudioPluginInstance() : nullptr;
+
+        if (! it->plugin->state.isAChildOf (it->plugin->edit.state))
+        {
+            it = list.erase (it);           // the effect (or its track) was removed
+            continue;
+        }
+
+        const bool force = juce::Time::getMillisecondCounter() < forceUntil();
+
+        if (pi != nullptr && (pi != it->appliedTo || force))
+        {
+            setInstanceValues (*ext, *pi, it->values, force);
+            it->appliedTo = pi;
+        }
+
+        ++it;
+    }
+}
+
 // Sets a hosted plugin's parameters (only those that differ: no needless
-// notifications). Async-created plugins have no instance yet; they start from
-// their state and get values on the next apply.
+// notifications) now if it has an instance, and on any instance it gets later.
 inline void setPluginValues (te::Plugin& plugin, const Wanted& w)
 {
     auto* ext = dynamic_cast<te::ExternalPlugin*> (&plugin);
     auto* pi = ext != nullptr ? ext->getAudioPluginInstance() : nullptr;
+    auto& list = pending();
+    auto it = std::find_if (list.begin(), list.end(), [&] (auto& p) { return p.plugin.get() == &plugin; });
 
-    if (pi == nullptr)
-        return;
+    if (it == list.end())
+    {
+        list.push_back ({ &plugin, {} });
+        it = std::prev (list.end());
+    }
 
-    for (auto& [key, v] : w.pluginValues)
-        if (auto* p = plugins::findParam (*pi, key); p != nullptr && std::abs (p->getValue() - v) > 1.0e-6f)
-            p->setValueNotifyingHost (v);
+    it->values = w.pluginValues;
+    it->appliedTo = pi;
+
+    if (pi != nullptr)
+        setInstanceValues (*ext, *pi, w.pluginValues);
 }
 
 // Whether an existing plugin is the effect w describes.
@@ -385,7 +489,10 @@ inline bool apply (te::AudioTrack& t, const std::vector<Wanted>& wanted)
     }
 
     if (reshaped)
+    {
         t.edit.restartPlayback();
+        rebuilt();
+    }
 
     return reshaped;
 }

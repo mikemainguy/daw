@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -19,7 +20,8 @@ import (
 // among audio tracks, removing a track removes its clips) so tests can check
 // that the engine always ends up holding exactly the model.
 type Engine struct {
-	Plugins []string // descriptions given to SetPlugins; a plugin effect's type is engine.PluginPrefix+desc
+	Plugins []string                     // descriptions given to SetPlugins; a plugin effect's type is engine.PluginPrefix+desc
+	Windows map[int64]map[string]float64 // open plugin windows: effect id -> their values
 	Order   []int64
 	Tracks  map[int64]engine.TrackDesc
 	Clips   map[int64]engine.ClipDesc
@@ -173,7 +175,26 @@ func (f *Engine) SetTrack(t engine.TrackDesc) error {
 		return err
 	}
 	f.Tracks[t.ID] = t
+	// Like a real plugin: values set by the host show in its open window, and a
+	// removed effect's window closes.
+	for id, w := range f.Windows {
+		i := slices.IndexFunc(t.Effects, func(e engine.EffectDesc) bool { return e.ID == id })
+		if i >= 0 {
+			maps.Copy(w, t.Effects[i].Params)
+		} else if !f.effectLoaded(id) {
+			delete(f.Windows, id)
+		}
+	}
 	return nil
+}
+
+func (f *Engine) effectLoaded(id int64) bool {
+	for _, t := range f.Tracks {
+		if slices.ContainsFunc(t.Effects, func(e engine.EffectDesc) bool { return e.ID == id }) {
+			return true
+		}
+	}
+	return false
 }
 
 // EffectTypes is a small catalogue shaped like the engine's.
@@ -210,6 +231,51 @@ func (f *Engine) SetPlugins(descs []string) error {
 	}
 	f.Plugins = slices.Clone(descs)
 	return nil
+}
+
+// OpenEffectWindow opens a window for a loaded plugin effect; its values start
+// as the effect's params. Tests turn knobs "in the window" with SetWindowValue.
+func (f *Engine) OpenEffectWindow(id int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.call("OpenEffectWindow"); err != nil {
+		return err
+	}
+	for _, t := range f.Tracks {
+		for _, e := range t.Effects {
+			if e.ID == id && strings.HasPrefix(e.Type, engine.PluginPrefix) {
+				if f.Windows == nil {
+					f.Windows = map[int64]map[string]float64{}
+				}
+				f.Windows[id] = maps.Clone(e.Params)
+				if f.Windows[id] == nil {
+					f.Windows[id] = map[string]float64{}
+				}
+				return nil
+			}
+		}
+	}
+	return engine.ErrBadArg
+}
+
+// SetWindowValue is the user turning a knob in an effect's window.
+func (f *Engine) SetWindowValue(id int64, param string, v float64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.Windows[id][param] = v
+}
+
+func (f *Engine) EffectWindowValues() (map[int64]map[string]float64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.call("EffectWindowValues"); err != nil {
+		return nil, err
+	}
+	out := map[int64]map[string]float64{}
+	for id, v := range f.Windows {
+		out[id] = maps.Clone(v)
+	}
+	return out, nil
 }
 
 // EffectStates reports "state-<id>" for every loaded plugin effect.

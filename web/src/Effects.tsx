@@ -142,6 +142,17 @@ export function EffectsPanel({
               >
                 {type?.name ?? (isPlugin(e.type) ? "Missing plugin" : e.type)}
               </span>
+              {type?.kind === "plugin" && (
+                <button
+                  className="fx-window"
+                  title="Open the plugin's own window (on the Mac running the daw); changes there show here"
+                  onClick={() =>
+                    session.send({ type: "openEffectWindow", effectId: e.id })
+                  }
+                >
+                  Window
+                </button>
+              )}
               <button
                 className={`bypass ${e.bypass ? "" : "on"}`}
                 title={
@@ -269,10 +280,15 @@ const fromUnit = (p: EffectParam, u: number) => {
 export function formatValue(p: EffectParam, v: number, plugin = false): string {
   // A plugin's values are 0..1 and its unit label describes its own scale, so
   // show the position (or the step), not a number in a unit it isn't.
-  if (plugin)
+  if (plugin) {
+    if (p.texts?.length)
+      return p.texts[
+        Math.round(Math.min(1, Math.max(0, v)) * (p.texts.length - 1))
+      ];
     return p.steps && p.steps > 1
       ? `${Math.round(v * (p.steps - 1)) + 1} / ${p.steps}`
       : `${Math.round(v * 100)}%`;
+  }
   const digits = Math.abs(v) >= 100 ? 0 : Math.abs(v) >= 10 ? 1 : 2;
   if (p.unit === "Hz" && v >= 1000)
     return `${(v / 1000).toFixed(v >= 10000 ? 1 : 2)} kHz`;

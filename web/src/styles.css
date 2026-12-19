@@ -152,3 +152,4 @@ button.link { background: none; border: none; padding: 0; color: var(--muted); t
 
 .fx-missing { margin: 4px 0 0; font-size: 11px; color: #e0a060; }
 .fx-more { margin-top: 2px; font-size: 11px; }
+.fx-window { font-size: 11px; padding: 1px 6px; }

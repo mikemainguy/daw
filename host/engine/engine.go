@@ -97,6 +97,9 @@ type PluginParam struct {
 	Default float64 `json:"default"`
 	Steps   int     `json:"steps,omitempty"` // >0: a discrete parameter with this many values
 	Label   string  `json:"label,omitempty"`
+	// Texts is how the plugin writes the value across its range (every step of
+	// a discrete parameter, else 101 evenly spaced values): the UI shows the nearest.
+	Texts []string `json:"texts,omitempty"`
 }
 
 // EffectType is an effect a track can use, with its parameters.
@@ -110,13 +113,14 @@ type EffectType struct {
 
 // EffectParam is one parameter, in friendly units.
 type EffectParam struct {
-	ID      string  `json:"id"`
-	Name    string  `json:"name"`
-	Min     float64 `json:"min"`
-	Max     float64 `json:"max"`
-	Default float64 `json:"default"`
-	Unit    string  `json:"unit"`
-	Steps   int     `json:"steps,omitempty"` // >0: a discrete parameter with this many values
+	ID      string   `json:"id"`
+	Name    string   `json:"name"`
+	Min     float64  `json:"min"`
+	Max     float64  `json:"max"`
+	Default float64  `json:"default"`
+	Unit    string   `json:"unit"`
+	Steps   int      `json:"steps,omitempty"` // >0: a discrete parameter with this many values
+	Texts   []string `json:"texts,omitempty"` // a plugin's own display of its values; see PluginParam
 }
 
 // PluginEffectType is a scanned plugin as an effect type: params 0..1.
@@ -125,7 +129,7 @@ func PluginEffectType(p ScannedPlugin) EffectType {
 		Params: []EffectParam{}}
 	for _, pp := range p.Params {
 		t.Params = append(t.Params, EffectParam{ID: pp.ID, Name: pp.Name, Min: 0, Max: 1, Default: pp.Default,
-			Unit: pp.Label, Steps: pp.Steps})
+			Unit: pp.Label, Steps: pp.Steps, Texts: pp.Texts})
 	}
 	return t
 }
@@ -352,6 +356,28 @@ func (e *Engine) SetPlugins(descs []string) error {
 	cs := C.CString(string(b))
 	defer C.free(unsafe.Pointer(cs))
 	return e.err(C.engine_set_plugins(e.h, cs))
+}
+
+// OpenEffectWindow opens a plugin effect's own window on this Mac's screen.
+func (e *Engine) OpenEffectWindow(effectID int64) error {
+	return e.err(C.engine_effect_open_window(e.h, C.int64_t(effectID)))
+}
+
+// EffectWindowValues returns the parameter values of every effect whose window
+// is open, by effect id.
+func (e *Engine) EffectWindowValues() (map[int64]map[string]float64, error) {
+	var raw map[string]map[string]float64
+	if err := e.jsonCallSize(1<<20, func(buf *C.char, n C.int32_t) C.int { return C.engine_effect_window_values(e.h, buf, n) }, &raw); err != nil {
+		return nil, err
+	}
+	out := make(map[int64]map[string]float64, len(raw))
+	for k, v := range raw {
+		var id int64
+		if _, err := fmt.Sscan(k, &id); err == nil {
+			out[id] = v
+		}
+	}
+	return out, nil
 }
 
 // EffectStates returns each loaded plugin effect's current state, by effect id.

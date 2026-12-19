@@ -54,6 +54,8 @@ export type EffectParam = {
   unit: string;
   /** >0: a discrete parameter with this many values */
   steps?: number;
+  /** a plugin's own display of its values across the range (show the nearest) */
+  texts?: string[];
 };
 /** kind "plugin": a hosted AU effect (type "plugin:…"), params normalised 0..1 */
 export type EffectType = { type: string; name: string; kind?: string; manufacturer?: string; params: EffectParam[] };
@@ -224,6 +226,8 @@ export type Command =
   | { type: "setTrackInput"; trackId: number; input?: Input }
   | { type: "armTrack"; trackId: number; on: boolean }
   | ({ type: "setTrackEffects"; trackId: number; effects: Effect[] } & Gesture)
+  /** opens a plugin effect's own window on the daw's Mac */
+  | { type: "openEffectWindow"; effectId: number }
   | ({
       type: "setTrack";
       trackId: number;

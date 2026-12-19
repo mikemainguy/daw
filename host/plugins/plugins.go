@@ -50,8 +50,13 @@ func RunChild(args []string) bool {
 	return true
 }
 
+// cacheVersion changes when scans learn more (2: parameter value texts); an
+// older cache is still used, and fully rescanned on the next Scan.
+const cacheVersion = 2
+
 // Cache is the scan results file.
 type Cache struct {
+	Version int                    `json:"version"`
 	Plugins []engine.ScannedPlugin `json:"plugins"`
 	Failed  map[string]string      `json:"failed,omitempty"` // identifier -> why
 }
@@ -79,6 +84,7 @@ type Scanner struct {
 	mu       sync.Mutex
 	cache    Cache
 	scanning bool
+	stale    bool // the cache predates cacheVersion
 }
 
 // DefaultPath is the cache in the user config dir.
@@ -99,6 +105,7 @@ func (s *Scanner) Load() error {
 	} else if errors.Is(err, os.ErrNotExist) {
 		err = nil
 	}
+	s.stale = len(s.cache.Plugins)+len(s.cache.Failed) > 0 && s.cache.Version != cacheVersion
 	list := slices.Clone(s.cache.Plugins)
 	s.mu.Unlock()
 	if s.OnChange != nil {
@@ -124,6 +131,7 @@ func (s *Scanner) Scan(ctx context.Context, all bool) error {
 		return nil
 	}
 	s.scanning = true
+	all = all || s.stale
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
@@ -156,7 +164,7 @@ func (s *Scanner) Scan(ctx context.Context, all bool) error {
 			todo = append(todo, id)
 		}
 	}
-	s.cache = Cache{Plugins: keep, Failed: failed}
+	s.cache = Cache{Version: cacheVersion, Plugins: keep, Failed: failed}
 	s.mu.Unlock()
 
 	st := Status{Scanning: true, Total: len(todo)}
@@ -204,6 +212,9 @@ func (s *Scanner) Scan(ctx context.Context, all bool) error {
 	})
 	list := slices.Clone(s.cache.Plugins)
 	err = s.save()
+	if err == nil {
+		s.stale = false
+	}
 	s.mu.Unlock()
 	s.status(Status{Done: st.Done, Total: st.Total})
 	if s.OnChange != nil {
