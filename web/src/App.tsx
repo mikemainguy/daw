@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Meters } from "./Meters";
 import { Tracks, projectLength } from "./Tracks";
+import { newGesture } from "./protocol";
 import { session } from "./session";
 
 type Stats = {
@@ -61,6 +62,7 @@ export function App() {
   const stats = useStats();
   const [path, setPath] = useState("");
   const [playing, setPlaying] = useState(false);
+  const masterGesture = useRef<string | undefined>(undefined);
 
   // Mirror the engine's transport state for the button label (cheap: only on change).
   useEffect(() => {
@@ -76,10 +78,15 @@ export function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement) return;
+      const t = e.target;
+      if (t instanceof HTMLInputElement && t.type !== "range" && t.type !== "checkbox") return; // typing
+      if (t instanceof HTMLInputElement && e.code === "Space") return; // let a focused control have Space
       if (e.code === "Space") {
         e.preventDefault();
         session.send({ type: session.frame?.playing ? "stop" : "play" });
+      } else if (e.code === "KeyZ" && (e.metaKey || e.ctrlKey)) {
+        e.preventDefault();
+        session.send({ type: e.shiftKey ? "redo" : "undo" });
       } else if (e.code === "KeyS" && (e.metaKey || e.ctrlKey)) {
         e.preventDefault();
         if (session.info?.untitled) session.error = "Untitled project: type a path and use Save As";
@@ -124,6 +131,20 @@ export function App() {
           Save
         </button>
         <button onClick={() => session.send({ type: "newProject" })}>New</button>
+        <button
+          disabled={!info?.canUndo}
+          title={info?.undoLabel ? `Undo ${info.undoLabel} (⌘Z)` : "Undo (⌘Z)"}
+          onClick={() => session.send({ type: "undo" })}
+        >
+          ↶
+        </button>
+        <button
+          disabled={!info?.canRedo}
+          title={info?.redoLabel ? `Redo ${info.redoLabel} (⇧⌘Z)` : "Redo (⇧⌘Z)"}
+          onClick={() => session.send({ type: "redo" })}
+        >
+          ↷
+        </button>
         <div className={`conn ${session.connected ? "on" : "off"}`}>
           {session.connected ? status?.device || "connected" : "disconnected"}
         </div>
@@ -162,7 +183,11 @@ export function App() {
             max={6}
             step={0.5}
             value={project?.master.gainDb ?? 0}
-            onChange={(e) => session.send({ type: "setMaster", gainDb: Number(e.target.value) })}
+            onPointerDown={() => (masterGesture.current = newGesture())}
+            onKeyDown={() => (masterGesture.current = newGesture())}
+            onChange={(e) =>
+              session.send({ type: "setMaster", gainDb: Number(e.target.value), gesture: masterGesture.current })
+            }
           />
           <span>{(project?.master.gainDb ?? 0).toFixed(1)} dB</span>
         </label>

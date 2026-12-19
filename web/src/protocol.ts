@@ -33,7 +33,16 @@ export type Project = {
   nextId: number;
 };
 
-export type Info = { path: string; untitled: boolean; dirty: boolean; looping: boolean };
+export type Info = {
+  path: string;
+  untitled: boolean;
+  dirty: boolean;
+  looping: boolean;
+  canUndo: boolean;
+  canRedo: boolean;
+  undoLabel?: string;
+  redoLabel?: string;
+};
 
 export type Snapshot = { type: "project"; version: number; info: Info; project: Project };
 
@@ -59,6 +68,10 @@ export type Result = {
   clipId?: number;
 };
 
+let gestureSeq = 0;
+/** A fresh gesture id: call on pointer-down, send it with every edit of the drag. */
+export const newGesture = () => `g${Date.now().toString(36)}-${gestureSeq++}`;
+
 /** Applies a patch, returning a new project (the old one is not modified), so
  *  React sees changed identities. Pure entity replacement: no domain logic. */
 export function applyPatch(p: Project, m: Patch): Project {
@@ -82,7 +95,13 @@ export function applyPatch(p: Project, m: Patch): Project {
   return { ...p, ...(m.set ?? {}), tracks };
 }
 
+/** Groups a continuous interaction (fader/clip drag) into one undo step. */
+type Gesture = { gesture?: string };
+
 export type Command =
+  // history
+  | { type: "undo" }
+  | { type: "redo" }
   // project
   | { type: "newProject"; name?: string }
   | { type: "openProject"; path: string }
@@ -94,7 +113,7 @@ export type Command =
   | { type: "addTrack"; name?: string; color?: string; index?: number }
   | { type: "removeTrack"; trackId: number }
   | { type: "moveTrack"; trackId: number; index: number }
-  | {
+  | ({
       type: "setTrack";
       trackId: number;
       name?: string;
@@ -103,14 +122,14 @@ export type Command =
       pan?: number;
       mute?: boolean;
       solo?: boolean;
-    }
+    } & Gesture)
   // clips
   | { type: "addClip"; trackId: number; source: string; start?: number; offset?: number; length?: number; gainDb?: number; name?: string }
-  | { type: "setClip"; clipId: number; trackId?: number; start?: number; offset?: number; length?: number; gainDb?: number; name?: string }
+  | ({ type: "setClip"; clipId: number; trackId?: number; start?: number; offset?: number; length?: number; gainDb?: number; name?: string } & Gesture)
   | { type: "removeClip"; clipId: number }
   // global
   | { type: "setTempo"; bpm?: number; num?: number; den?: number }
-  | { type: "setMaster"; gainDb: number }
+  | ({ type: "setMaster"; gainDb: number } & Gesture)
   | { type: "loop"; on: boolean }
   // transport & housekeeping (not part of the model)
   | { type: "play" }

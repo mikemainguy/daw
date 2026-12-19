@@ -7,7 +7,9 @@
 //	the old/new diff → commit → publish a patch (old/new diff again)
 //
 // So there is exactly one path from "the model changed" to "the engine and every
-// client know", whatever the command was. Undo (dec-x9swjte) reuses it.
+// client know", whatever the command was. Undo and redo (dec-x9swjte) reuse it:
+// committed models are never mutated, so history is a stack of model pointers
+// and undo is "transition to the previous one".
 //
 // Clients are thin (pri-8y5txcq): they get a snapshot, then patches that replace
 // whole entities; they never compute model state.
@@ -18,8 +20,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"unicode"
 
 	"daw/engine"
 	"daw/project"
@@ -49,6 +53,21 @@ type Info struct {
 	Untitled bool   `json:"untitled"` // never saved by the user; lives in a temp dir
 	Dirty    bool   `json:"dirty"`    // edits since the last save/open
 	Looping  bool   `json:"looping"`
+
+	CanUndo   bool   `json:"canUndo"`
+	CanRedo   bool   `json:"canRedo"`
+	UndoLabel string `json:"undoLabel,omitempty"` // e.g. "Set Clip"
+	RedoLabel string `json:"redoLabel,omitempty"`
+}
+
+// maxHistory bounds the undo stack; models share nothing, so each step costs a
+// full copy of the project (a few KB to a few hundred KB).
+const maxHistory = 500
+
+// step is one undo/redo entry: the model to go back (or forward) to.
+type step struct {
+	model *project.Project
+	label string
 }
 
 // Snapshot is the whole state; sent on connect, open/new, and resync.
@@ -71,6 +90,10 @@ type Session struct {
 	version  uint64
 	info     Info
 	listener Listener
+
+	undo, redo []step
+	gesture    string           // gesture of the last edit; equal ones coalesce
+	saved      *project.Project // the model as last saved/opened; Dirty is model != saved
 }
 
 // New starts an untitled empty project.
@@ -145,18 +168,23 @@ func (s *Session) Apply(c Command) (Result, error) {
 		s.info.Looping = c.On
 		s.publishInfo()
 		return Result{}, nil
+	case "undo":
+		return Result{}, s.travel(&s.undo, &s.redo, "undo")
+	case "redo":
+		return Result{}, s.travel(&s.redo, &s.undo, "redo")
 	}
 	if f, ok := edits[c.Type]; ok {
 		var r Result
-		err := s.edit(func(p *project.Project) error { var err error; r, err = f(s, p, c); return err })
+		err := s.edit(label(c.Type), c.Gesture, func(p *project.Project) error { var err error; r, err = f(s, p, c); return err })
 		return r, err
 	}
 	return Result{}, fmt.Errorf("%w %q", ErrUnknownCommand, c.Type)
 }
 
 // edit applies mutate to a clone and, if the result is valid and the engine
-// accepts it, commits and publishes it.
-func (s *Session) edit(mutate func(p *project.Project) error) error {
+// accepts it, commits and publishes it as one undo step. Consecutive edits with
+// the same non-empty gesture (one fader or clip drag) share one step.
+func (s *Session) edit(label, gesture string, mutate func(p *project.Project) error) error {
 	old := s.model
 	next := old.Clone()
 	if err := mutate(next); err != nil {
@@ -165,19 +193,94 @@ func (s *Session) edit(mutate func(p *project.Project) error) error {
 	if err := next.Validate(); err != nil {
 		return err
 	}
-	patch := Diff(old, next)
-	if patch.Empty() {
-		return nil
-	}
-	if err := s.reconcile(old, next); err != nil {
+	patch, err := s.transition(next)
+	if err != nil || patch == nil {
 		return err
 	}
-	s.model = next
-	s.info.Dirty = true
-	s.version++
-	patch.Type, patch.Prev, patch.Version, patch.Info = "patch", s.version-1, s.version, &s.info
-	s.publish(patch)
+	if gesture == "" || gesture != s.gesture || len(s.undo) == 0 {
+		s.undo = append(s.undo, step{old, label})
+		if len(s.undo) > maxHistory {
+			s.undo = slices.Delete(s.undo, 0, len(s.undo)-maxHistory)
+		}
+	}
+	s.gesture = gesture
+	s.redo = nil
+	s.publishEdit(patch)
 	return nil
+}
+
+// travel moves one step through history: pops from, pushes the current model on
+// to, and transitions the engine and clients like any edit.
+func (s *Session) travel(from, to *[]step, what string) error {
+	if len(*from) == 0 {
+		return fmt.Errorf("nothing to %s", what)
+	}
+	st := (*from)[len(*from)-1]
+	cur := s.model
+	patch, err := s.transition(st.model)
+	if err != nil {
+		return err
+	}
+	*from = (*from)[:len(*from)-1]
+	*to = append(*to, step{cur, st.label})
+	s.gesture = "" // a later drag starts a fresh step
+	if patch == nil {
+		patch = &Patch{} // identical models: still publish the history change
+	}
+	s.publishEdit(patch)
+	return nil
+}
+
+// transition makes next the model, reconciling the engine; a nil patch means no
+// change. On error nothing changed.
+func (s *Session) transition(next *project.Project) (*Patch, error) {
+	patch := Diff(s.model, next)
+	if patch.Empty() {
+		return nil, nil
+	}
+	if err := s.reconcile(s.model, next); err != nil {
+		return nil, err
+	}
+	s.model = next
+	return patch, nil
+}
+
+// publishEdit stamps and sends a model patch with fresh info.
+func (s *Session) publishEdit(patch *Patch) {
+	s.info.Dirty = s.model != s.saved
+	s.version++
+	s.refreshHistoryInfo()
+	info := s.info
+	patch.Type, patch.Prev, patch.Version, patch.Info = "patch", s.version-1, s.version, &info
+	s.publish(patch)
+}
+
+func (s *Session) refreshHistoryInfo() {
+	s.info.CanUndo, s.info.CanRedo = len(s.undo) > 0, len(s.redo) > 0
+	s.info.UndoLabel, s.info.RedoLabel = "", ""
+	if s.info.CanUndo {
+		s.info.UndoLabel = s.undo[len(s.undo)-1].label
+	}
+	if s.info.CanRedo {
+		s.info.RedoLabel = s.redo[len(s.redo)-1].label
+	}
+}
+
+// label turns a command type into a menu label: "setTrack" → "Set Track".
+func label(typ string) string {
+	var b strings.Builder
+	for i, r := range typ {
+		switch {
+		case i == 0:
+			b.WriteRune(unicode.ToUpper(r))
+		case unicode.IsUpper(r):
+			b.WriteByte(' ')
+			b.WriteRune(r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 func (s *Session) publish(msg any) {
@@ -201,7 +304,9 @@ func (s *Session) install(p *project.Project, dir string, untitled bool) error {
 	if s.model != nil && s.info.Untitled && s.info.Path != dir {
 		removeUntitled(s.info.Path) // its unsaved edits are abandoned
 	}
-	s.model = p
+	s.model, s.saved = p, p
+	s.undo, s.redo, s.gesture = nil, nil, ""
+	s.refreshHistoryInfo()
 	s.info.Path, s.info.Untitled, s.info.Dirty = dir, untitled, false
 	s.syncLoop(p.Length())
 	s.version++
@@ -243,6 +348,7 @@ func (s *Session) save() error {
 	if err := project.Save(s.info.Path, s.model); err != nil {
 		return err
 	}
+	s.saved = s.model
 	s.info.Dirty = false
 	s.publishInfo()
 	return nil
@@ -264,7 +370,8 @@ func (s *Session) saveAs(dest string) error {
 		if entries, err := os.ReadDir(dest); err == nil && len(entries) > 0 {
 			return fmt.Errorf("%s already exists and is not empty", dest)
 		}
-		for _, src := range s.model.Sources() {
+		// Every source history can reach, so undo still has its audio afterwards.
+		for _, src := range s.historySources() {
 			if err := project.CopySource(s.info.Path, dest, src); err != nil {
 				return err
 			}
@@ -273,6 +380,7 @@ func (s *Session) saveAs(dest string) error {
 	if err := project.Save(dest, s.model); err != nil {
 		return err
 	}
+	s.saved = s.model
 	old, wasUntitled := s.info.Path, s.info.Untitled
 	s.info.Path, s.info.Untitled, s.info.Dirty = dest, false, false
 	if dest != old {
@@ -283,6 +391,27 @@ func (s *Session) saveAs(dest string) error {
 	}
 	s.publishInfo()
 	return nil
+}
+
+func (s *Session) historySources() []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(p *project.Project) {
+		for _, src := range p.Sources() {
+			if !seen[src] {
+				seen[src] = true
+				out = append(out, src)
+			}
+		}
+	}
+	add(s.model)
+	for _, st := range s.undo {
+		add(st.model)
+	}
+	for _, st := range s.redo {
+		add(st.model)
+	}
+	return out
 }
 
 // repointClips makes the engine play every clip from the current bundle (after

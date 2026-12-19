@@ -14,6 +14,9 @@ import (
 type Command struct {
 	Type  string `json:"type"`
 	ReqID string `json:"reqId,omitempty"` // echoed in the result
+	// Gesture groups a continuous interaction (a fader or clip drag): consecutive
+	// edits with the same non-empty gesture are one undo step.
+	Gesture string `json:"gesture,omitempty"`
 
 	Path    string   `json:"path,omitempty"`
 	Name    *string  `json:"name,omitempty"`
