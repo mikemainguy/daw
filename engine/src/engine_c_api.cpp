@@ -2149,7 +2149,9 @@ int engine_test_window_turn (engine_t* e, int64_t effect_id, const char* param, 
                             for (int i = 0; i < ps.size(); ++i)
                                 if (daw::plugins::paramKey (*ps[i], i) == juce::String::fromUTF8 (param))
                                 {
+                                    ps[i]->beginChangeGesture();   // as a plugin's window does
                                     ps[i]->setValueNotifyingHost (value);
+                                    ps[i]->endChangeGesture();
                                     return ENGINE_OK;
                                 }
                         }

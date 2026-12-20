@@ -247,13 +247,40 @@ inline void setValue (te::Plugin& plugin, const Param& p, float friendly)
 
 using PluginValues = std::vector<std::pair<juce::String, float>>;
 
+// When each plugin parameter was last touched in the plugin's own window. A
+// knob turned there comes wrapped in a gesture (AU's begin/end parameter change
+// gesture events, which JUCE and Tracktion pass on); a plugin resetting itself
+// when it is prepared does not. So a value the plugin changed is the user's only
+// if its parameter had a gesture lately. Message thread only.
+struct GestureLog final : te::AutomatableParameter::Listener
+{
+    void curveHasChanged (te::AutomatableParameter&) override {}
+    void parameterChangeGestureBegin (te::AutomatableParameter& p) override { touched[&p] = { true, now() }; }
+    void parameterChangeGestureEnd (te::AutomatableParameter& p) override   { touched[&p] = { false, now() }; }
+
+    // Touched in the last two seconds, or being touched now.
+    bool recent (const te::AutomatableParameter& p) const
+    {
+        auto it = touched.find (&p);
+        return it != touched.end() && (it->second.first || now() - it->second.second < 2000);
+    }
+
+    static juce::uint32 now() { return juce::Time::getMillisecondCounter(); }
+
+    // Keys are only compared, never followed: a parameter gone stays here harmlessly.
+    std::map<const te::AutomatableParameter*, std::pair<bool, juce::uint32>> touched;
+};
+
+// Never destroyed: parameters that outlive everything else still point at it.
+inline GestureLog& gestures() { static auto* g = new GestureLog(); return *g; }
+
 // Tracktion keeps its own copy of each parameter (and pushes it to the plugin
 // when playback is wired up), so values go through Tracktion's parameter: its
 // id is the JUCE parameter's paramID if it has one, else its index.
 // force (a re-send after something may have re-prepared the plugin): repair a
-// parameter the plugin reset without telling anyone, but keep one the plugin
-// itself reported changing since the host last set it (a knob turned in its
-// window: Tracktion's copy follows those); that value is adopted into values.
+// parameter the plugin reset, but keep one the user is turning in the plugin's
+// window (a recent gesture on it; see GestureLog): that value is adopted into
+// values.
 inline void setInstanceValues (te::ExternalPlugin& ext, juce::AudioPluginInstance& pi, PluginValues& values,
                                bool force = false)
 {
@@ -271,12 +298,15 @@ inline void setInstanceValues (te::ExternalPlugin& ext, juce::AudioPluginInstanc
 
             if (auto ap = ext.getAutomatableParameterByID (teId))
             {
-                if (force && std::abs (ap->getCurrentValue() - v) > 1.0e-6f)
-                    v = ap->getCurrentValue();   // the plugin changed it itself: keep that
+                ap->addListener (&gestures());   // once: ListenerList ignores repeats
+                const bool differs = std::abs (ap->getCurrentValue() - v) > 1.0e-6f;
+
+                if (force && differs && gestures().recent (*ap))
+                    v = ap->getCurrentValue();   // being turned in its window: keep that
+                else if (differs)
+                    ap->setParameter (v, juce::sendNotificationSync);
                 else if (force)
                     ps[i]->setValue (v);   // the plugin may have reset under an unchanged cache
-                else if (std::abs (ap->getCurrentValue() - v) > 1.0e-6f)
-                    ap->setParameter (v, juce::sendNotificationSync);
             }
             else if (std::abs (ps[i]->getValue() - v) > 1.0e-6f)
                 ps[i]->setValueNotifyingHost (v);   // not automatable in Tracktion
