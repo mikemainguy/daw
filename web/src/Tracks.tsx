@@ -195,7 +195,7 @@ export function Tracks({ project }: { project: Project }) {
                   S
                 </button>
                 <ArmButton track={t} />
-                {hasCovered(t.clips) && (
+                {hasTakes(t.clips) && (
                   <button
                     className={`takesbtn ${takesOpen.has(t.id) ? "open" : ""}`}
                     title="Show every take on this track and choose which one plays"
@@ -240,7 +240,7 @@ export function Tracks({ project }: { project: Project }) {
               </div>
             </div>
             {takesOpen.has(t.id) &&
-              hasCovered(t.clips) &&
+              hasTakes(t.clips) &&
               takes(t.clips).map(({ clip, heard }) => (
                 <div key={clip.id} className={`takehead ${heard}`}>
                   <span className="takename" title={clip.name}>
@@ -274,7 +274,7 @@ export function Tracks({ project }: { project: Project }) {
               ))}
             </div>
             {takesOpen.has(t.id) &&
-              hasCovered(t.clips) &&
+              hasTakes(t.clips) &&
               takes(t.clips).map(({ clip, heard, spans }) => (
                 <TakeLane
                   key={clip.id}
@@ -299,10 +299,9 @@ export function Tracks({ project }: { project: Project }) {
 // Take lanes (iss-33x376w): where clips overlap only the top one is heard, but
 // the others are kept; these rows show each and let the user choose all or
 // sections of one (comping).
-const overlaps = (a: Clip, b: Clip) =>
-  a.start < b.start + b.length && b.start < a.start + a.length;
-const hasCovered = (clips: Clip[]) =>
-  clips.some((c) => clips.some((o) => o !== c && overlaps(o, c)));
+/** The Takes rows are the only way to delete a take, so they are there while
+ *  any take is, not only while takes overlap. */
+const hasTakes = (clips: Clip[]) => clips.some((c) => !c.take);
 type Heard = "heard" | "partly" | "hidden";
 const HEARD: Record<Heard, string> = {
   heard: "plays",

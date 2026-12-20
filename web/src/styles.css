@@ -136,7 +136,7 @@ button.link { background: none; border: none; padding: 0; color: var(--muted); t
 .fx-row .grip { cursor: grab; color: var(--muted); padding: 2px 4px; margin-left: -4px; }
 .fx-row .grip.off { cursor: not-allowed; opacity: 0.4; }
 .fx-row .grip:hover { color: var(--text); }
-.fx-row .fx-name { flex: 1; }
+.fx-row .fx-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fx-row .bypass { height: 20px; padding: 0 6px; font-size: 11px; }
 .fx-row .bypass.on { background: #9ece6a; color: #111; }
 .fx-row .x { width: 20px; height: 20px; padding: 0; }
@@ -194,3 +194,10 @@ button.link { background: none; border: none; padding: 0; color: var(--muted); t
 .tempo-dialog .readings button.on { background: #3d59a1; color: #fff; }
 .tempo-dialog .primary { background: #3d59a1; color: #fff; }
 .tempo-dialog .error { color: #f7768e; margin: 0; }
+/* low-latency monitoring and effect delay (iss-frach61) */
+.lowlat { border-top-right-radius: 0; border-bottom-right-radius: 0; white-space: nowrap; }
+.lowlat.on { background: #2f4a3a; color: #cfe9c0; }
+.lowlat.on.live { background: #3f6b45; color: #fff; }
+.fx-delay { font-size: 10px; padding: 1px 5px; border-radius: 3px; background: #252a3a; color: var(--muted, #8089a8); white-space: nowrap; }
+.fx-delay.slow { background: #4a3a1e; color: #e0af68; }
+.fx-delay.skipped { background: #4a3a1e; color: #e0af68; font-style: italic; }

@@ -19,6 +19,8 @@
 #include "plugins.h"
 
 #include <functional>
+#include <map>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -305,6 +307,27 @@ inline juce::uint32& forceUntil()
 }
 
 // Something may re-prepare plugins: re-send their values for the next second.
+// Low-latency monitoring (iss-frach61): while a track plays its live input,
+// effects that add more than a limit are skipped (taken out of the graph, with
+// every bypassed effect: Tracktion delays every track to the slowest plugin, the
+// live input included). The engine decides which (engine::updateLowLatency);
+// apply() keeps them off until then.
+struct LowLatencyState
+{
+    bool active = false;               // removing bypassed plugins from the graph
+    std::set<int64_t> skipped;         // effects switched off for it
+    std::map<int64_t, bool> bypassed;  // what the host asked, by effect
+};
+
+inline LowLatencyState& lowLatency() { static LowLatencyState s; return s; }
+
+inline bool wantEnabled (int64_t id)
+{
+    auto& ll = lowLatency();
+    auto it = ll.bypassed.find (id);
+    return ! (it != ll.bypassed.end() && it->second) && ll.skipped.count (id) == 0;
+}
+
 inline void rebuilt() { forceUntil() = juce::Time::getMillisecondCounter() + 1000; }
 
 inline std::vector<Pending>& pending()
@@ -537,8 +560,10 @@ inline bool apply (te::AudioTrack& t, const std::vector<Wanted>& wanted)
             for (size_t k = 0; k < w.type->params.size(); ++k)
                 setValue (*plugin, w.type->params[k], w.values[k]);
 
-        if (plugin->isEnabled() == w.bypass)
-            plugin->setEnabled (! w.bypass);
+        lowLatency().bypassed[w.id] = w.bypass;
+
+        if (plugin->isEnabled() != wantEnabled (w.id))
+            plugin->setEnabled (wantEnabled (w.id));
     }
 
     if (reshaped)

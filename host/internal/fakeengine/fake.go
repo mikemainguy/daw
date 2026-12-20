@@ -21,20 +21,25 @@ import (
 // among audio tracks, removing a track removes its clips) so tests can check
 // that the engine always ends up holding exactly the model.
 type Engine struct {
-	Plugins     []string                     // descriptions given to SetPlugins; a plugin effect's type is engine.PluginPrefix+desc
-	Windows     map[int64]map[string]float64 // open plugin windows: effect id -> their values
-	InputGains  map[int64]float64            // SetTrackInputGain, by track
-	Metronome   project.Metronome            // the last SetMetronome (Level is what was sent)
-	TempoResult *engine.Tempo                // what DetectTempo answers
-	TempoCall   []any                        // DetectTempo's last arguments
-	Order       []int64
-	Tracks      map[int64]engine.TrackDesc
-	Clips       map[int64]engine.ClipDesc
-	Tempo       [3]float64
-	Master      float32
-	Loop        [2]float64
-	Calls       []string
-	FailOn      string // method name that returns an error
+	Plugins    []string                     // descriptions given to SetPlugins; a plugin effect's type is engine.PluginPrefix+desc
+	Windows    map[int64]map[string]float64 // open plugin windows: effect id -> their values
+	InputGains map[int64]float64            // SetTrackInputGain, by track
+	Metronome  project.Metronome            // the last SetMetronome (Level is what was sent)
+	LowLatency [2]float64                   // the last SetLowLatency: on (1/0), limit ms
+	// What EffectLatency reports: delay by effect id, skipped effects, active.
+	Latency          map[int64]float64
+	Skipped          []int64
+	LowLatencyActive bool
+	TempoResult      *engine.Tempo // what DetectTempo answers
+	TempoCall        []any         // DetectTempo's last arguments
+	Order            []int64
+	Tracks           map[int64]engine.TrackDesc
+	Clips            map[int64]engine.ClipDesc
+	Tempo            [3]float64
+	Master           float32
+	Loop             [2]float64
+	Calls            []string
+	FailOn           string // method name that returns an error
 	// Inputs and Armed mirror the shim's per-track input wishes.
 	Inputs map[int64]engine.InputDesc
 	Armed  map[int64]bool
@@ -113,6 +118,23 @@ func (f *Engine) SetMetronome(on bool, level float64, recordOnly bool, countInBa
 	defer f.mu.Unlock()
 	f.Metronome = project.Metronome{On: on, Level: level, RecordOnly: recordOnly, CountInBars: countInBars}
 	return f.call("SetMetronome")
+}
+func (f *Engine) SetLowLatency(on bool, limitMs float64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.LowLatency = [2]float64{0, limitMs}
+	if on {
+		f.LowLatency[0] = 1
+	}
+	return f.call("SetLowLatency")
+}
+func (f *Engine) EffectLatency() (engine.EffectLatency, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.call("EffectLatency"); err != nil {
+		return engine.EffectLatency{}, err
+	}
+	return engine.EffectLatency{Seconds: maps.Clone(f.Latency), Skipped: slices.Clone(f.Skipped), Active: f.LowLatencyActive}, nil
 }
 func (f *Engine) SetMasterGainDB(db float32) error {
 	f.Master = db

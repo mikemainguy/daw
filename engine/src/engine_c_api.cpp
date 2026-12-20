@@ -243,6 +243,10 @@ struct DawBehaviour : te::EngineBehaviour
 
     bool isDescriptionOfWaveDevicesSupported() override  { return true; }
 
+    // Only in low-latency monitoring: otherwise a bypassed plugin keeps its place
+    // (and its delay), so bypassing doesn't shift a track in time.
+    bool shouldBypassedPluginsBeRemovedFromPlaybackGraph() override  { return daw::fx::lowLatency().active; }
+
     void describeWaveDevices (std::vector<te::WaveDeviceDescription>& list, juce::AudioIODevice& dev, bool isInput) override
     {
         list.clear();   // Tracktion passes its previous list in
@@ -367,6 +371,7 @@ struct engine : private juce::Timer, private te::TransportControl::Listener
     {
         daw::fx::applyPending();   // plugin values waiting for their instance
         updateInputMeterMap();
+        updateLowLatency();
 
         // Tracktion stops transports when it rebuilds devices (e.g. its first MIDI
         // scan after startup). The user's intent lives here, so resync to it.
@@ -880,6 +885,60 @@ struct engine : private juce::Timer, private te::TransportControl::Listener
     {
         while (! trackTaps.empty())
             detachTrackMeter (trackTaps.begin()->first);
+    }
+
+    // Low-latency monitoring (iss-frach61). Tracktion lines every track up with
+    // the slowest plugin in the Edit, live inputs included: one pitch shifter
+    // anywhere put ~90 ms between a mic and the headphones. While any track plays
+    // its live input, effects adding more than the limit are switched off and,
+    // with every bypassed effect, taken out of the graph. Left alone mid-take.
+    struct LowLatency { bool on = true; double limit = 0.010; } lowLatency;
+
+    bool anyLive()
+    {
+        auto* ctx = edit != nullptr ? edit->getCurrentPlaybackContext() : nullptr;
+
+        if (ctx == nullptr)
+            return false;
+
+        for (auto& [id, w] : wantedInputs)
+            if (auto* t = track (id))
+                for (auto* inst : ctx->getAllInputs())
+                    if (inst->getTargets().contains (t->itemID) && inst->isLivePlayEnabled (*t))
+                        return true;
+
+        return false;
+    }
+
+    void updateLowLatency()
+    {
+        if (edit == nullptr || recordPass || edit->getTransport().isRecording())
+            return;
+
+        const bool live = lowLatency.on && anyLive();
+        std::set<int64_t> skip;
+
+        if (live)
+            for (auto* t : te::getAudioTracks (*edit))
+                for (auto* p : t->pluginList)
+                    if (auto id = daw::fx::effectId (*p); id != 0 && p->getLatencySeconds() > lowLatency.limit)
+                        skip.insert (id);
+
+        auto& ll = daw::fx::lowLatency();
+
+        if (live == ll.active && skip == ll.skipped)
+            return;
+
+        ll.active = live;
+        ll.skipped = skip;
+
+        for (auto* t : te::getAudioTracks (*edit))
+            for (auto* p : t->pluginList)
+                if (auto id = daw::fx::effectId (*p); id != 0 && p->isEnabled() != daw::fx::wantEnabled (id))
+                    p->setEnabled (daw::fx::wantEnabled (id));
+
+        edit->restartPlayback();
+        daw::fx::rebuilt();   // plugins put back are prepared again
     }
 
     void installEdit (std::unique_ptr<te::Edit> newEdit, std::map<int64_t, te::EditItemID> newTracks,
@@ -1452,6 +1511,19 @@ int engine_set_metronome (engine_t* e, int32_t on, float level, int32_t record_o
         if (e->edit != nullptr)
             e->applyMetronome (*e->edit);
 
+        return ENGINE_OK;
+    });
+}
+
+int engine_set_low_latency (engine_t* e, int32_t on, float limit_ms)
+{
+    if (! std::isfinite (limit_ms) || limit_ms < 0 || limit_ms > 1000)
+        return ENGINE_ERR_BAD_ARG;
+
+    return onMessageThread (e, [&]() -> int
+    {
+        e->lowLatency = { on != 0, limit_ms / 1000.0 };
+        e->updateLowLatency();
         return ENGINE_OK;
     });
 }
@@ -2083,6 +2155,32 @@ int engine_test_window_turn (engine_t* e, int64_t effect_id, const char* param, 
                         }
 
         return ENGINE_ERR_BAD_ARG;
+    });
+}
+
+int engine_effect_latency (engine_t* e, char* out, int32_t out_len)
+{
+    if (out == nullptr || out_len <= 0)
+        return ENGINE_ERR_BAD_ARG;
+
+    return withEdit (e, [&] (te::Edit& ed) -> int
+    {
+        auto latency = new juce::DynamicObject();
+        juce::Array<juce::var> skipped;
+
+        for (auto* t : te::getAudioTracks (ed))
+            for (auto* p : t->pluginList)
+                if (auto id = daw::fx::effectId (*p); id != 0)
+                    latency->setProperty (juce::String (id), p->getLatencySeconds());
+
+        for (auto id : daw::fx::lowLatency().skipped)
+            skipped.add ((juce::int64) id);
+
+        auto obj = new juce::DynamicObject();
+        obj->setProperty ("latency", juce::var (latency));
+        obj->setProperty ("skipped", skipped);
+        obj->setProperty ("active", daw::fx::lowLatency().active);
+        return writeJSON (e, juce::var (obj), out, out_len);
     });
 }
 

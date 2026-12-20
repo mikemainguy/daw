@@ -39,6 +39,8 @@ type Engine interface {
 	BuildEdit(engine.EditDesc) error
 	SetTempo(bpm float64, num, den int) error
 	SetMetronome(on bool, level float64, recordOnly bool, countInBars int) error
+	SetLowLatency(on bool, limitMs float64) error
+	EffectLatency() (engine.EffectLatency, error)
 	SetMasterGainDB(db float32) error
 	AddTrack(t engine.TrackDesc, index int) error
 	RemoveTrack(id int64) error
@@ -91,6 +93,14 @@ type Info struct {
 	// Notice reports what was recovered after the daw stopped unexpectedly
 	// (iss-4htgmd9); cleared when another project opens.
 	Notice string `json:"notice,omitempty"`
+
+	// EffectLatencyMs is how much each effect delays its track, by effect id
+	// (only those that do). LowLatency is true while low-latency monitoring is
+	// at work (a track plays its live input); SkippedEffects are the effects it
+	// has switched off meanwhile (iss-frach61).
+	EffectLatencyMs map[int64]float64 `json:"effectLatencyMs,omitempty"`
+	LowLatency      bool              `json:"lowLatency,omitempty"`
+	SkippedEffects  []int64           `json:"skippedEffects,omitempty"`
 }
 
 // maxHistory bounds the undo stack; models share nothing, so each step costs a
@@ -662,7 +672,14 @@ func (s *Session) buildEdit(p *project.Project, dir string) error {
 	if err := setMetronome(s.eng, p.Metronome); err != nil {
 		return err
 	}
+	if err := setMonitoring(s.eng, p.Monitoring); err != nil {
+		return err
+	}
 	return s.applyInputs(p)
+}
+
+func setMonitoring(e Engine, m project.Monitoring) error {
+	return e.SetLowLatency(!m.KeepSlowEffects, m.Limit())
 }
 
 func setMetronome(e Engine, m project.Metronome) error {

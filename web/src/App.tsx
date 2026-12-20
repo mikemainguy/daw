@@ -1,4 +1,5 @@
 import { MetronomeControls, TempoField } from "./Metronome";
+import { MonitoringControls } from "./Monitoring";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { AudioSettings } from "./AudioSettings";
 import { Meters } from "./Meters";
@@ -211,6 +212,7 @@ export function App() {
         </div>
         {project && <TempoField project={project} />}
         {project && <MetronomeControls project={project} />}
+        {project && <MonitoringControls project={project} />}
         <button onClick={() => session.send({ type: "addTrack" })}>+ Track</button>
         <label className="gain">
           Master

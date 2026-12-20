@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"maps"
 	"math"
 	"slices"
 	"time"
@@ -36,6 +37,9 @@ func (s *Session) WatchEffectWindows(ctx context.Context, every time.Duration) {
 		case <-t.C:
 			if err := s.pollEffectWindows(time.Now()); err != nil {
 				log.Printf("plugin windows: %v", err)
+			}
+			if err := s.pollEffectLatency(); err != nil {
+				log.Printf("effect latency: %v", err)
 			}
 		}
 	}
@@ -100,6 +104,38 @@ func (s *Session) pollEffectWindows(now time.Time) error {
 		if err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// pollEffectLatency follows what each effect delays its track by (known once
+// its plugin is prepared) and what low-latency monitoring has switched off.
+func (s *Session) pollEffectLatency() error {
+	l, err := s.eng.EffectLatency() // hops to the engine's thread: not under s.mu
+	if err != nil {
+		return err
+	}
+	ms := map[int64]float64{}
+	for id, sec := range l.Seconds {
+		if v := math.Round(sec*10000) / 10; v > 0 {
+			ms[id] = v
+		}
+	}
+	if len(ms) == 0 {
+		ms = nil
+	}
+	skipped := slices.Sorted(slices.Values(l.Skipped))
+	if len(skipped) == 0 {
+		skipped = nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if maps.Equal(ms, s.info.EffectLatencyMs) && slices.Equal(skipped, s.info.SkippedEffects) && l.Active == s.info.LowLatency {
+		return nil
+	}
+	s.info.EffectLatencyMs, s.info.SkippedEffects, s.info.LowLatency = ms, skipped, l.Active
+	if s.model != nil {
+		s.publishInfo()
 	}
 	return nil
 }

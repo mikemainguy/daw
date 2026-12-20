@@ -52,6 +52,8 @@ type Command struct {
 	Input     *project.Input     `json:"input,omitempty"`
 	Effects   []project.Effect   `json:"effects,omitempty"`
 	Metronome *project.Metronome `json:"metronome,omitempty"`
+	// Monitoring is setMonitoring's whole setting.
+	Monitoring *project.Monitoring `json:"monitoring,omitempty"`
 }
 
 type editFunc func(s *Session, p *project.Project, c Command) (Result, error)
@@ -277,6 +279,14 @@ var edits = map[string]editFunc{
 			return Result{}, fmt.Errorf("setMetronome: metronome required")
 		}
 		p.Metronome = *c.Metronome
+		return Result{}, nil
+	},
+	// setMonitoring {monitoring}: low-latency monitoring (iss-frach61)
+	"setMonitoring": func(_ *Session, p *project.Project, c Command) (Result, error) {
+		if c.Monitoring == nil {
+			return Result{}, fmt.Errorf("setMonitoring: monitoring required")
+		}
+		p.Monitoring = *c.Monitoring
 		return Result{}, nil
 	},
 	// setMaster {gainDb}

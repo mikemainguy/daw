@@ -97,10 +97,12 @@ export function EffectsPanel({
       {chain.length === 0 && <p className="fx-empty">No effects yet.</p>}
       {chain.map((e, i) => {
         const type = types.find((t) => t.type === e.type);
+        const delay = session.info?.effectLatencyMs?.[e.id] ?? 0;
+        const skipped = session.info?.skippedEffects?.includes(e.id) ?? false;
         return (
           <div
             key={e.id}
-            className={`fx ${e.bypass ? "bypassed" : ""} ${dragFrom === i ? "dragging" : ""}`}
+            className={`fx ${e.bypass || skipped ? "bypassed" : ""} ${dragFrom === i ? "dragging" : ""}`}
             draggable={!recording && grabbed === i}
             onDragStart={(ev) => {
               if (grabbed !== i) {
@@ -142,6 +144,23 @@ export function EffectsPanel({
               >
                 {type?.name ?? (isPlugin(e.type) ? "Missing plugin" : e.type)}
               </span>
+              {skipped ? (
+                <span
+                  className="fx-delay skipped"
+                  title={`Delays its track by ${delay.toFixed(1)} ms, so it is skipped while a track plays its live input (low-latency monitoring). It comes back when monitoring stops.`}
+                >
+                  skipped
+                </span>
+              ) : (
+                delay >= 0.5 && (
+                  <span
+                    className={`fx-delay ${delay > 10 ? "slow" : ""}`}
+                    title="How much this effect delays its track. While anything is monitored live, every track is held back to the slowest effect, unless low-latency monitoring skips it."
+                  >
+                    +{delay < 10 ? delay.toFixed(1) : Math.round(delay)} ms
+                  </span>
+                )
+              )}
               {type?.kind === "plugin" && (
                 <button
                   className="fx-window"

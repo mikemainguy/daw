@@ -435,6 +435,45 @@ func (e *Engine) EffectWindowValues() (map[int64]map[string]float64, error) {
 	return out, nil
 }
 
+// SetLowLatency sets low-latency monitoring: while any track plays its live
+// input, effects adding more than limitMs are switched off so nothing delays
+// that input.
+func (e *Engine) SetLowLatency(on bool, limitMs float64) error {
+	v := C.int32_t(0)
+	if on {
+		v = 1
+	}
+	return e.err(C.engine_set_low_latency(e.h, v, C.float(limitMs)))
+}
+
+// EffectLatency is how much each effect delays its track, and what low-latency
+// monitoring has switched off.
+type EffectLatency struct {
+	Seconds map[int64]float64 // by effect id
+	Skipped []int64
+	Active  bool // a track is playing its live input and low-latency is on
+}
+
+// EffectLatency reports each effect's delay and the low-latency state.
+func (e *Engine) EffectLatency() (EffectLatency, error) {
+	var raw struct {
+		Latency map[string]float64 `json:"latency"`
+		Skipped []int64            `json:"skipped"`
+		Active  bool               `json:"active"`
+	}
+	if err := e.jsonCallSize(1<<20, func(buf *C.char, n C.int32_t) C.int { return C.engine_effect_latency(e.h, buf, n) }, &raw); err != nil {
+		return EffectLatency{}, err
+	}
+	out := EffectLatency{Seconds: make(map[int64]float64, len(raw.Latency)), Skipped: raw.Skipped, Active: raw.Active}
+	for k, v := range raw.Latency {
+		var id int64
+		if _, err := fmt.Sscan(k, &id); err == nil {
+			out.Seconds[id] = v
+		}
+	}
+	return out, nil
+}
+
 // EffectStates returns each loaded plugin effect's current state, by effect id.
 func (e *Engine) EffectStates() (map[int64]string, error) {
 	var raw map[string]string

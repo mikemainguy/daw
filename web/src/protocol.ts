@@ -70,10 +70,20 @@ export type Project = {
   master: { gainDb: number };
   /** the click and count-in; level 0.2..1 (absent: 0.6), countInBars 0..2 */
   metronome?: Metronome;
+  /** low-latency monitoring; absent: on, 10 ms */
+  monitoring?: Monitoring;
   tracks: Track[];
   nextId: number;
   /** device override for this project; absent: the user's default applies */
   audio?: AudioPref | null;
+};
+
+/** Low-latency monitoring (iss-frach61): while a track plays its live input,
+ *  effects delaying by more than limitMs (absent: 10) are skipped, unless
+ *  keepSlowEffects. */
+export type Monitoring = {
+  keepSlowEffects?: boolean;
+  limitMs?: number;
 };
 
 export type Metronome = {
@@ -144,6 +154,12 @@ export type Info = {
   effectsVersion?: number;
   /** a plugin scan in progress, e.g. "Scanning plugins 3/24" */
   pluginScan?: string;
+  /** how much each effect delays its track (ms), by effect id; only those that do */
+  effectLatencyMs?: Record<string, number>;
+  /** low-latency monitoring is at work: a track plays its live input */
+  lowLatency?: boolean;
+  /** effects low-latency monitoring has switched off meanwhile */
+  skippedEffects?: number[];
 };
 
 export type Snapshot = { type: "project"; version: number; info: Info; project: Project };
@@ -280,6 +296,7 @@ export type Command =
   | { type: "setTempoFromAudio"; bpm: number; downbeat?: number }
   /** the click and count-in (an edit: undoable, saved) */
   | ({ type: "setMetronome"; metronome: Metronome } & Gesture)
+  | { type: "setMonitoring"; monitoring: Monitoring }
   | { type: "setProjectAudio"; audio?: AudioPref }
   | { type: "loop"; on: boolean }
   // transport & housekeeping (not part of the model)

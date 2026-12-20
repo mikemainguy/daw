@@ -99,6 +99,16 @@ int engine_set_plugins(engine_t*, const char* json);
  * plugin sets the parameter and tells the host). value is 0..1. */
 int engine_test_window_turn(engine_t*, int64_t effect_id, const char* param, float value);
 
+/* Low-latency monitoring: while any track plays its live input, effects that
+ * add more than limit_ms are switched off (and every bypassed effect leaves the
+ * graph), so nothing delays the live input. On by default, 10 ms. */
+int engine_set_low_latency(engine_t*, int32_t on, float limit_ms);
+
+/* JSON {"latency": {"<effect id>": seconds}, "skipped": [ids], "active": bool}:
+ * what each effect delays its track by, and what low-latency monitoring has
+ * switched off. */
+int engine_effect_latency(engine_t*, char* out, int32_t out_len);
+
 int engine_effect_states(engine_t*, char* out, int32_t out_len);
 
 /* The plugin's own window (iss-62bmy23), on this Mac's screen.

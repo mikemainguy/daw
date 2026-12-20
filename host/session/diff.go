@@ -31,17 +31,18 @@ type Patch struct {
 
 // Top is every project field except the tracks.
 type Top struct {
-	Name      string            `json:"name"`
-	TempoBPM  float64           `json:"tempoBpm"`
-	TimeSig   project.TimeSig   `json:"timeSig"`
-	Master    project.Master    `json:"master"`
-	Metronome project.Metronome `json:"metronome"`
-	NextID    int64             `json:"nextId"`
-	Audio     *project.Audio    `json:"audio"` // null: no project override
+	Name       string             `json:"name"`
+	TempoBPM   float64            `json:"tempoBpm"`
+	TimeSig    project.TimeSig    `json:"timeSig"`
+	Master     project.Master     `json:"master"`
+	Metronome  project.Metronome  `json:"metronome"`
+	Monitoring project.Monitoring `json:"monitoring"`
+	NextID     int64              `json:"nextId"`
+	Audio      *project.Audio     `json:"audio"` // null: no project override
 }
 
 func top(p *project.Project) Top {
-	return Top{p.Name, p.TempoBPM, p.TimeSig, p.Master, p.Metronome, p.NextID, p.Audio}
+	return Top{p.Name, p.TempoBPM, p.TimeSig, p.Master, p.Metronome, p.Monitoring, p.NextID, p.Audio}
 }
 
 // Empty reports whether the patch changes nothing in the project.
@@ -127,6 +128,11 @@ func (s *Session) applyDiff(a, b *project.Project) error {
 
 	if a.TempoBPM != b.TempoBPM || a.TimeSig != b.TimeSig {
 		if err := e.SetTempo(b.TempoBPM, b.TimeSig.Num, b.TimeSig.Den); err != nil {
+			return err
+		}
+	}
+	if a.Monitoring != b.Monitoring {
+		if err := setMonitoring(e, b.Monitoring); err != nil {
 			return err
 		}
 	}

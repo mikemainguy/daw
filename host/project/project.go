@@ -27,14 +27,15 @@ const (
 )
 
 type Project struct {
-	SchemaVersion int       `json:"schemaVersion"`
-	Name          string    `json:"name"`
-	TempoBPM      float64   `json:"tempoBpm"`
-	TimeSig       TimeSig   `json:"timeSig"`
-	Master        Master    `json:"master"`
-	Metronome     Metronome `json:"metronome"`
-	Tracks        []Track   `json:"tracks"` // display order
-	NextID        int64     `json:"nextId"`
+	SchemaVersion int        `json:"schemaVersion"`
+	Name          string     `json:"name"`
+	TempoBPM      float64    `json:"tempoBpm"`
+	TimeSig       TimeSig    `json:"timeSig"`
+	Master        Master     `json:"master"`
+	Metronome     Metronome  `json:"metronome"`
+	Monitoring    Monitoring `json:"monitoring,omitzero"`
+	Tracks        []Track    `json:"tracks"` // display order
+	NextID        int64      `json:"nextId"`
 	// Audio overrides the user's default device settings for this project,
 	// field by field; nil (or an empty field) means "use my default".
 	Audio *Audio `json:"audio,omitempty"`
@@ -48,6 +49,26 @@ type Metronome struct {
 	Level       float64 `json:"level,omitempty"`
 	RecordOnly  bool    `json:"recordOnly,omitempty"`
 	CountInBars int     `json:"countInBars,omitempty"`
+}
+
+// Monitoring is how live inputs are heard (iss-frach61). Low-latency
+// monitoring is on unless KeepSlowEffects: while a track plays its live input,
+// effects that delay by more than LimitMs (0: DefaultLatencyLimitMs) are
+// skipped, a pitch shifter's ~90 ms being added to every live input otherwise.
+type Monitoring struct {
+	KeepSlowEffects bool    `json:"keepSlowEffects,omitempty"`
+	LimitMs         float64 `json:"limitMs,omitempty"`
+}
+
+// DefaultLatencyLimitMs is the low-latency limit of a project that has not set one.
+const DefaultLatencyLimitMs = 10
+
+// Limit is the limit to use: LimitMs, or the default when unset.
+func (m Monitoring) Limit() float64 {
+	if m.LimitMs == 0 {
+		return DefaultLatencyLimitMs
+	}
+	return m.LimitMs
 }
 
 // DefaultClickLevel is the click level of a project that has not set one.
@@ -333,6 +354,9 @@ func (p *Project) Validate() error {
 	}
 	if !inRange(p.Master.GainDB, MinGainDB, MaxTrackGainDB) {
 		bad("master gain %v dB out of range", p.Master.GainDB)
+	}
+	if m := p.Monitoring; m.LimitMs < 0 || m.LimitMs > 100 {
+		bad("low-latency limit %v ms out of range", m.LimitMs)
 	}
 	if m := p.Metronome; m.Level != 0 && !inRange(m.Level, 0.2, 1) || m.CountInBars < 0 || m.CountInBars > 2 {
 		bad("metronome level %v or count-in %d bars out of range", m.Level, m.CountInBars)
