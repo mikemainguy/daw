@@ -210,3 +210,41 @@ button.link { background: none; border: none; padding: 0; color: var(--muted); t
 .fx-delay { font-size: 10px; padding: 1px 5px; border-radius: 3px; background: #252a3a; color: var(--muted, #8089a8); white-space: nowrap; }
 .fx-delay.slow { background: #4a3a1e; color: #e0af68; }
 .fx-delay.skipped { background: #4a3a1e; color: #e0af68; font-style: italic; }
+/* comp section editing (iss-4h3ks5r) */
+.heardspan.sel { border: 2px solid #e0af68; background: rgba(224, 175, 104, 0.22); }
+.heardspan.moving { border-style: dashed; }
+/* track edits (iss-jtqjhdp): regions with a bar to move them and ends to trim, a
+   selected range, the selected track, and the snap toggle */
+.lane.sel, .head.sel { background: #181c2a; }
+.region { position: absolute; top: 4px; bottom: 4px; pointer-events: none; box-sizing: border-box; }
+.regionbar { position: absolute; top: 0; left: 0; right: 0; height: 16px; pointer-events: auto; cursor: grab; border-radius: 4px 4px 0 0; }
+.regionbar:hover { background: rgba(192, 202, 245, 0.12); }
+.regionedge { position: absolute; top: 0; bottom: 0; width: 6px; pointer-events: auto; cursor: ew-resize; }
+.regionedge.start { left: -3px; }
+.regionedge.end { right: -3px; }
+.regionedge:hover { background: rgba(224, 175, 104, 0.5); }
+.region.ghost { border: 2px dashed #e0af68; border-radius: 4px; }
+.rangesel { position: absolute; top: 0; bottom: 0; background: rgba(122, 162, 247, 0.25); border-left: 1px solid #7aa2f7; border-right: 1px solid #7aa2f7; pointer-events: none; }
+.tl-corner { gap: 6px; }
+.snapbtn { font-size: 10px; padding: 1px 6px; background: transparent; color: var(--muted); border: 1px solid var(--border); border-radius: 3px; cursor: pointer; }
+.snapbtn.on { color: #e0af68; border-color: #e0af68; }
+/* a stretch selected on a take row (iss-qwftyyv) */
+.compsel.kept { background: rgba(122, 162, 247, 0.22); border-left-width: 2px; border-right-width: 2px; }
+/* loops (iss-npb5s0v): the loop bar above the strip, and track loops' repeats */
+.tl-top { grid-template-rows: 10px 20px; height: 30px; }
+.loopbar { position: relative; height: 10px; overflow: hidden; cursor: crosshair; background: #11141d; }
+.loopspan { position: absolute; top: 1px; bottom: 1px; background: rgba(224, 175, 104, 0.25); border-radius: 2px; cursor: grab; }
+.loopspan.on { background: rgba(224, 175, 104, 0.7); }
+.loopspan.dragging { outline: 1px dashed #e0af68; }
+.loopedge { position: absolute; top: 0; bottom: 0; width: 6px; cursor: ew-resize; }
+.loopedge.start { left: -3px; }
+.loopedge.end { right: -3px; }
+.repeat { opacity: 0.45; pointer-events: none; }
+.repeatcut { position: absolute; top: 4px; bottom: 4px; border-left: 1px dashed rgba(224, 175, 104, 0.7); pointer-events: none; }
+.tloop { position: absolute; bottom: 0; height: 14px; pointer-events: none; border-bottom: 2px solid #e0af68; box-sizing: border-box; }
+.tloopsrc { position: absolute; left: 0; bottom: 0; height: 12px; font-size: 9px; line-height: 12px; color: #e0af68; background: rgba(224, 175, 104, 0.15); padding: 0 3px; box-sizing: border-box; overflow: hidden; white-space: nowrap; pointer-events: auto; }
+.tloopsrc .x { font-size: 10px; line-height: 10px; padding: 0 3px; margin-left: 4px; }
+.tloopend { position: absolute; right: -4px; bottom: 0; width: 8px; height: 30px; cursor: ew-resize; pointer-events: auto; background: rgba(224, 175, 104, 0.6); border-radius: 2px; }
+.loopcountlabel { cursor: text; }
+.loopcountlabel:hover { text-decoration: underline; }
+.loopcount { width: 44px; height: 11px; font-size: 9px; padding: 0 2px; border: 1px solid #e0af68; background: #11141d; color: #e0af68; }

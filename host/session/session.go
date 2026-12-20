@@ -275,6 +275,7 @@ func (s *Session) SourcePath(source string) (string, error) {
 type Result struct {
 	TrackID int64        `json:"trackId,omitempty"` // a track the command created
 	ClipID  int64        `json:"clipId,omitempty"`  // a clip the command created
+	LoopID  int64        `json:"loopId,omitempty"`  // a track loop the command created
 	Tempo   *TempoResult `json:"tempo,omitempty"`   // detectTempo
 }
 
@@ -504,7 +505,7 @@ func (s *Session) install(p *project.Project, dir string, untitled bool) error {
 	s.refreshHistoryInfo()
 	s.info.Path, s.info.Untitled, s.info.Dirty = dir, untitled, false
 	s.writeStateLocked()
-	s.syncLoop(p.Length())
+	s.syncLoop(p)
 	s.version++
 	s.publish(s.snapshotLocked())
 	return nil
@@ -618,12 +619,12 @@ func (s *Session) historySources() []string {
 // repointClips makes the engine play every clip from the current bundle (after
 // save-as moved it), clip by clip so playback continues; on failure it rebuilds.
 func (s *Session) repointClips() {
-	for _, t := range s.model.Tracks {
+	for _, t := range expand(s.model).Tracks {
 		for _, c := range t.Clips {
 			d := clipDesc(&c, t.ID, s.info.Path)
 			if s.eng.RemoveClip(c.ID) != nil || s.eng.AddClip(d) != nil {
 				_ = s.buildEdit(s.model, s.info.Path)
-				s.syncLoop(s.model.Length())
+				s.syncLoop(s.model)
 				return
 			}
 		}
@@ -640,21 +641,13 @@ func removeUntitled(dir string) {
 	}
 }
 
-// syncLoop keeps the loop range on the whole project.
-func (s *Session) syncLoop(length float64) {
-	if length > 0 {
-		_ = s.eng.SetLoopRange(0, length)
-	}
-	_ = s.eng.SetLooping(s.info.Looping)
-}
-
 // editDesc describes a whole project for BuildEdit.
 func (s *Session) editDesc(p *project.Project, dir string) engine.EditDesc {
 	d := engine.EditDesc{
 		TempoBPM: p.TempoBPM, TimeSigNum: p.TimeSig.Num, TimeSigDen: p.TimeSig.Den,
 		MasterGainDB: float32(p.Master.GainDB),
 	}
-	for _, t := range p.Tracks {
+	for _, t := range expand(p).Tracks { // track loops' repeats included
 		d.Tracks = append(d.Tracks, s.trackDesc(&t))
 		for _, c := range t.Clips {
 			d.Clips = append(d.Clips, clipDesc(&c, t.ID, dir))

@@ -1,6 +1,7 @@
 package session
 
 import (
+	"cmp"
 	"daw/engine"
 	"errors"
 	"fmt"
@@ -32,6 +33,18 @@ type Command struct {
 	// From and To (seconds on the timeline) pick a section (chooseTake).
 	From *float64 `json:"from,omitempty"`
 	To   *float64 `json:"to,omitempty"`
+	// NewFrom and NewTo are where moveSection puts the section; At is where
+	// splitSection cuts (iss-4h3ks5r).
+	NewFrom *float64 `json:"newFrom,omitempty"`
+	NewTo   *float64 `json:"newTo,omitempty"`
+	At      *float64 `json:"at,omitempty"`
+	// By is how far moveRegion moves (seconds); ToTrackID is where pasteRange
+	// pastes (default: the same track). Track edits: iss-jtqjhdp.
+	By *float64 `json:"by,omitempty"`
+	// LoopID names a track loop; Until is how long it repeats (iss-npb5s0v).
+	LoopID    int64    `json:"loopId,omitempty"`
+	Until     *float64 `json:"until,omitempty"`
+	ToTrackID int64    `json:"toTrackId,omitempty"`
 	// EffectID names an effect (openEffectWindow).
 	EffectID int64 `json:"effectId,omitempty"`
 	// InputGain is the device's own input gain, 0..1 (setInputGain).
@@ -240,7 +253,231 @@ var edits = map[string]editFunc{
 		if math.IsNaN(from) || math.IsNaN(to) || to-from < minSection {
 			return Result{}, fmt.Errorf("chooseTake: the section must be at least %g s inside the take", minSection)
 		}
-		chooseTake(p, t, cl, from, to)
+		chooseTake(p, t, cl, from, to, true)
+		return Result{}, nil
+	},
+	// Editing comp sections (iss-4h3ks5r): a section is a heard part of a
+	// take, as the take rows show it. clipId is the take or one of its sections.
+	//
+	// deleteSection {clipId, from, to}: the take stops being heard there and what
+	// is underneath plays again.
+	"deleteSection": func(_ *Session, p *project.Project, c Command) (Result, error) {
+		take, t, from, to, err := sectionArgs(p, c)
+		if err != nil {
+			return Result{}, err
+		}
+		return Result{}, unchooseTake(p, t, take, from, to)
+	},
+	// moveSection {clipId, from, to, newFrom, newTo}: the take is heard over
+	// newFrom..newTo instead of from..to (a slide, or one edge moved); the audio
+	// stays in time with the take.
+	"moveSection": func(_ *Session, p *project.Project, c Command) (Result, error) {
+		take, t, from, to, err := sectionArgs(p, c)
+		if err != nil {
+			return Result{}, err
+		}
+		if c.NewFrom == nil || c.NewTo == nil {
+			return Result{}, fmt.Errorf("moveSection: newFrom and newTo required")
+		}
+		nf, nt := max(take.Start, *c.NewFrom), min(take.Start+take.Length, *c.NewTo)
+		if math.IsNaN(nf) || math.IsNaN(nt) || nt-nf < minSection {
+			return Result{}, fmt.Errorf("moveSection: the section must be at least %g s inside the take", minSection)
+		}
+		tk := *take
+		if err := unchooseTake(p, t, take, from, to); err != nil {
+			return Result{}, err
+		}
+		cl, _ := p.Clip(tk.ID)
+		chooseTake(p, t, cl, nf, nt, false)
+		return Result{}, nil
+	},
+	// splitSection {clipId, at}: cuts the section heard at `at` in two, so each
+	// half can be moved or deleted on its own.
+	"splitSection": func(_ *Session, p *project.Project, c Command) (Result, error) {
+		cl, t := p.Clip(c.ClipID)
+		if cl == nil {
+			return Result{}, fmt.Errorf("no clip %d", c.ClipID)
+		}
+		if c.At == nil || math.IsNaN(*c.At) {
+			return Result{}, fmt.Errorf("splitSection: at required")
+		}
+		return Result{}, splitSection(p, t, cl.ID, *c.At)
+	},
+	// Track edits (iss-jtqjhdp): each cuts through every take and comp section on
+	// the track, so the comp stays as it was. A region is a stretch of the
+	// track with no gap or cut in it, named by its from..to.
+	//
+	// splitTrack {trackId, at}: cuts everything at `at`; the parts then move and
+	// trim on their own.
+	"splitTrack": func(_ *Session, p *project.Project, c Command) (Result, error) {
+		t, _ := p.Track(c.TrackID)
+		if t == nil {
+			return Result{}, errNoTrack(c.TrackID)
+		}
+		if c.At == nil || !finite(*c.At) {
+			return Result{}, fmt.Errorf("splitTrack: at required")
+		}
+		if !cutTrack(p, t, *c.At) {
+			return Result{}, fmt.Errorf("nothing on %s to split at %.2f s", t.Name, *c.At)
+		}
+		return Result{}, nil
+	},
+	// deleteRange {trackId, from, to}: removes that stretch of every clip,
+	// leaving a gap (later audio stays where it is).
+	"deleteRange": func(_ *Session, p *project.Project, c Command) (Result, error) {
+		t, from, to, err := trackRange(p, c)
+		if err != nil {
+			return Result{}, err
+		}
+		cutTrack(p, t, from)
+		cutTrack(p, t, to)
+		n := len(t.Clips)
+		t.Clips = slices.DeleteFunc(t.Clips, func(o project.Clip) bool {
+			return o.Start >= from-1e-6 && o.Start+o.Length <= to+1e-6
+		})
+		if len(t.Clips) == n {
+			return Result{}, fmt.Errorf("nothing on %s between %.2f and %.2f s", t.Name, from, to)
+		}
+		return Result{}, nil
+	},
+	// moveRegion {trackId, from, to, by}: moves every clip inside from..to by
+	// `by` seconds, takes and sections together; where it lands on other audio
+	// it plays on top (as a new recording would).
+	"moveRegion": func(_ *Session, p *project.Project, c Command) (Result, error) {
+		t, from, to, err := trackRange(p, c)
+		if err != nil {
+			return Result{}, err
+		}
+		if c.By == nil || !finite(*c.By) {
+			return Result{}, fmt.Errorf("moveRegion: by required")
+		}
+		in := regionClips(t, from, to)
+		if len(in) == 0 {
+			return Result{}, fmt.Errorf("nothing on %s between %.2f and %.2f s", t.Name, from, to)
+		}
+		by := *c.By
+		for _, i := range in {
+			by = max(by, -t.Clips[i].Start) // not before 0
+		}
+		if math.Abs(by) < 1e-9 {
+			return Result{}, nil
+		}
+		for _, i := range in {
+			t.Clips[i].Start += by
+		}
+		raiseAll(p, t, in)
+		return Result{}, nil
+	},
+	// trimRegion {trackId, from, to, newFrom, newTo}: moves the region's start
+	// and/or end. In, it cuts every clip there; out, the clips that start (or
+	// end) at that edge grow back as far as their recordings go.
+	"trimRegion": func(s *Session, p *project.Project, c Command) (Result, error) {
+		t, from, to, err := trackRange(p, c)
+		if err != nil {
+			return Result{}, err
+		}
+		if c.NewFrom == nil || c.NewTo == nil || !finite(*c.NewFrom) || !finite(*c.NewTo) {
+			return Result{}, fmt.Errorf("trimRegion: newFrom and newTo required")
+		}
+		nf, nt := max(0, *c.NewFrom), *c.NewTo
+		if nt-nf < minSection {
+			return Result{}, fmt.Errorf("trimRegion: at least %g s must be left", minSection)
+		}
+		if len(regionClips(t, from, to)) == 0 {
+			return Result{}, fmt.Errorf("nothing on %s between %.2f and %.2f s", t.Name, from, to)
+		}
+		// Grow first (onto the old edges), then cut.
+		if nf < from {
+			growEdge(s, p, t, from, to, from-nf, true)
+		}
+		if nt > to {
+			growEdge(s, p, t, from, to, nt-to, false)
+		}
+		if nf > from {
+			cutTrack(p, t, nf)
+			t.Clips = slices.DeleteFunc(t.Clips, func(o project.Clip) bool {
+				return o.Start >= from-1e-6 && o.Start+o.Length <= nf+1e-6
+			})
+		}
+		if nt < to {
+			cutTrack(p, t, nt)
+			t.Clips = slices.DeleteFunc(t.Clips, func(o project.Clip) bool {
+				return o.Start >= nt-1e-6 && o.Start+o.Length <= to+1e-6
+			})
+		}
+		return Result{}, nil
+	},
+	// pasteRange {trackId, from, to, at, toTrackId?}: copies that stretch of the
+	// track (every take and section, cut at from and to) to `at` on toTrackId
+	// (default: the same track), on top of what is there. Duplicate is a paste
+	// at `to`.
+	"pasteRange": func(_ *Session, p *project.Project, c Command) (Result, error) {
+		t, from, to, err := trackRange(p, c)
+		if err != nil {
+			return Result{}, err
+		}
+		if c.At == nil || !finite(*c.At) || *c.At < 0 {
+			return Result{}, fmt.Errorf("pasteRange: at required")
+		}
+		dst := t
+		if c.ToTrackID != 0 {
+			if dst, _ = p.Track(c.ToTrackID); dst == nil {
+				return Result{}, errNoTrack(c.ToTrackID)
+			}
+		}
+		// Cut a copy of the track, keeping its ids out of the project's.
+		scratch := project.Track{Clips: slices.Clone(t.Clips)}
+		next := p.NextID
+		cutTrack(p, &scratch, from)
+		cutTrack(p, &scratch, to)
+		p.NextID = next // the scratch pieces' ids are given out again below
+		var in []project.Clip
+		for _, o := range scratch.Clips {
+			if o.Start >= from-1e-6 && o.Start+o.Length <= to+1e-6 {
+				in = append(in, o)
+			}
+		}
+		if len(in) == 0 {
+			return Result{}, fmt.Errorf("nothing on %s between %.2f and %.2f s to copy", t.Name, from, to)
+		}
+		slices.SortFunc(in, func(a, b project.Clip) int { return cmp.Or(cmp.Compare(a.Layer, b.Layer), cmp.Compare(a.ID, b.ID)) })
+		ids := map[int64]int64{}
+		for i := range in {
+			id := p.NewID()
+			ids[in[i].ID] = id
+			in[i].ID, in[i].Layer = id, id // bottom to top, above all there
+			in[i].Start += *c.At - from
+		}
+		for i := range in {
+			if in[i].Take != 0 {
+				in[i].Take = ids[in[i].Take] // its take was cut with it, so copied too
+			}
+		}
+		dst.Clips = append(dst.Clips, in...)
+		return Result{}, nil
+	},
+	// eraseTake {clipId, from, to} (iss-qwftyyv): that stretch of the take (clipId
+	// is the take or one of its sections) is gone, with its sections there;
+	// where it was heard, what is underneath plays (or nothing). Undo brings it
+	// back.
+	"eraseTake": func(_ *Session, p *project.Project, c Command) (Result, error) {
+		take, t, from, to, err := sectionArgs(p, c)
+		if err != nil {
+			return Result{}, err
+		}
+		id := take.ID
+		end := take.Start + take.Length
+		of := func(id int64) func(project.Clip) bool {
+			return func(o project.Clip) bool { return o.ID == id || o.Take == id }
+		}
+		if to < end-minSection/2 { // keep what is after: cut there first
+			cutClips(p, t, to, of(id))
+		}
+		if from > take.Start+minSection/2 { // the middle part is the right one
+			_, right := cutClips(p, t, from, of(id))
+			id = right[id]
+		}
+		t.Clips = slices.DeleteFunc(t.Clips, of(id))
 		return Result{}, nil
 	},
 	// removeClip {clipId}
@@ -367,7 +604,9 @@ const minSection = 0.01
 // are trimmed away; then, unless take is already heard there, it is raised
 // (the whole take) or a section of it is added on top, joined to its own
 // neighbouring sections.
-func chooseTake(p *project.Project, t *project.Track, take *project.Clip, from, to float64) {
+// join: merge with this take's sections that touch from..to (a comp choice);
+// section editing passes false so the user's splits stay.
+func chooseTake(p *project.Project, t *project.Track, take *project.Clip, from, to float64, join bool) {
 	takeID, whole := take.ID, from <= take.Start+1e-9 && to >= take.Start+take.Length-1e-9
 	tk := *take
 	if heardThroughout(t, takeID, from, to) {
@@ -408,7 +647,7 @@ func chooseTake(p *project.Project, t *project.Track, take *project.Clip, from, 
 		return
 	}
 	// Join with this take's sections that end at from or start at to.
-	for i := 0; i < len(t.Clips); i++ {
+	for i := 0; join && i < len(t.Clips); i++ {
 		o := t.Clips[i]
 		if o.Take != takeID {
 			continue
@@ -424,6 +663,318 @@ func chooseTake(p *project.Project, t *project.Track, take *project.Clip, from, 
 		ID: id, Name: tk.Name, Source: tk.Source, Start: from, Offset: tk.Offset + (from - tk.Start),
 		Length: to - from, GainDB: tk.GainDB, Layer: id, Take: takeID,
 	})
+}
+
+const eps = 1e-9
+
+func finite(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }
+
+// trackRange reads a track edit's track and from..to.
+func trackRange(p *project.Project, c Command) (*project.Track, float64, float64, error) {
+	t, _ := p.Track(c.TrackID)
+	if t == nil {
+		return nil, 0, 0, errNoTrack(c.TrackID)
+	}
+	if c.From == nil || c.To == nil || !finite(*c.From) || !finite(*c.To) {
+		return nil, 0, 0, fmt.Errorf("%s: from and to required", c.Type)
+	}
+	from, to := max(0, *c.From), *c.To
+	if to-from < minSection {
+		return nil, 0, 0, fmt.Errorf("%s: the range must be at least %g s", c.Type, minSection)
+	}
+	return t, from, to, nil
+}
+
+// regionClips is the indexes of t's clips wholly inside from..to.
+func regionClips(t *project.Track, from, to float64) []int {
+	var in []int
+	for i, o := range t.Clips {
+		if o.Start >= from-1e-6 && o.Start+o.Length <= to+1e-6 {
+			in = append(in, i)
+		}
+	}
+	return in
+}
+
+// raiseAll puts the clips at idx above every other clip on t, keeping their
+// order among themselves.
+func raiseAll(p *project.Project, t *project.Track, idx []int) {
+	slices.SortFunc(idx, func(a, b int) int {
+		x, y := t.Clips[a], t.Clips[b]
+		return cmp.Or(cmp.Compare(x.Layer, y.Layer), cmp.Compare(x.ID, y.ID))
+	})
+	for _, i := range idx {
+		t.Clips[i].Layer = p.NewID()
+	}
+}
+
+// cutTrack cuts every clip on t that spans `at` in two: the left part keeps
+// its id, the right gets a new one at the same layer (the two never overlap,
+// so nothing changes in what is heard). Sections after the cut follow their
+// take's right part. It reports whether anything was cut.
+func cutTrack(p *project.Project, t *project.Track, at float64) bool {
+	cut, _ := cutClips(p, t, at, nil)
+	return cut
+}
+
+// cutClips is cutTrack for the clips `which` accepts (all, if nil); it also
+// returns each cut take's right part's id.
+func cutClips(p *project.Project, t *project.Track, at float64, which func(project.Clip) bool) (bool, map[int64]int64) {
+	right := map[int64]int64{} // a take's id -> its right part's
+	cut := false
+	n := len(t.Clips)
+	for i := 0; i < n; i++ {
+		o := t.Clips[i]
+		if which != nil && !which(o) || o.Start >= at-minSection/2 || o.Start+o.Length <= at+minSection/2 {
+			continue
+		}
+		cut = true
+		t.Clips[i].Length = at - o.Start
+		r := o
+		r.ID = p.NewID()
+		r.Offset += at - o.Start
+		r.Start, r.Length = at, o.Start+o.Length-at
+		t.Clips = append(t.Clips, r)
+		if o.Take == 0 {
+			right[o.ID] = r.ID
+		}
+	}
+	for i := range t.Clips {
+		if r, ok := right[t.Clips[i].Take]; ok && t.Clips[i].Start >= at-eps {
+			t.Clips[i].Take = r
+		}
+	}
+	return cut, right
+}
+
+// growEdge grows the region from..to by d at its start (or end): every clip
+// whose edge is there grows as far as its recording (and its take, for a
+// section) allows.
+func growEdge(s *Session, p *project.Project, t *project.Track, from, to, d float64, start bool) {
+	edge := to
+	if start {
+		edge = from
+	}
+	in := regionClips(t, from, to)
+	room := map[int64]float64{} // how far each take grew
+	grow := func(i int, limit float64) {
+		o := &t.Clips[i]
+		if start {
+			g := min(d, o.Offset, o.Start, limit)
+			o.Start, o.Offset, o.Length = o.Start-g, o.Offset-g, o.Length+g
+			room[o.ID] = g
+		} else {
+			g := min(d, limit)
+			if info, err := s.eng.AudioFileInfo(project.SourcePath(s.info.Path, o.Source)); err == nil {
+				g = min(g, info.LengthSec-o.Offset-o.Length)
+			}
+			g = max(g, 0)
+			o.Length += g
+			room[o.ID] = g
+		}
+	}
+	at := func(o project.Clip) bool {
+		if start {
+			return math.Abs(o.Start-edge) < 1e-6
+		}
+		return math.Abs(o.Start+o.Length-edge) < 1e-6
+	}
+	for _, i := range in { // takes first: a section may not outgrow its take
+		if t.Clips[i].Take == 0 && at(t.Clips[i]) {
+			grow(i, d)
+		}
+	}
+	for _, i := range in {
+		if o := t.Clips[i]; o.Take != 0 && at(o) {
+			tk, _ := p.Clip(o.Take)
+			if tk == nil {
+				continue
+			}
+			lim := 0.0
+			if start {
+				lim = o.Start - tk.Start
+			} else {
+				lim = tk.Start + tk.Length - (o.Start + o.Length)
+			}
+			grow(i, lim)
+		}
+	}
+}
+
+// sectionArgs reads a section command's take (clipId may be a section of it)
+// and its range, clamped to the take.
+func sectionArgs(p *project.Project, c Command) (*project.Clip, *project.Track, float64, float64, error) {
+	cl, t := p.Clip(c.ClipID)
+	if cl == nil {
+		return nil, nil, 0, 0, fmt.Errorf("no clip %d", c.ClipID)
+	}
+	if cl.Take != 0 {
+		if cl, t = p.Clip(cl.Take); cl == nil {
+			return nil, nil, 0, 0, fmt.Errorf("no take for clip %d", c.ClipID)
+		}
+	}
+	if c.From == nil || c.To == nil {
+		return nil, nil, 0, 0, fmt.Errorf("%s: from and to required", c.Type)
+	}
+	from, to := max(cl.Start, *c.From), min(cl.Start+cl.Length, *c.To)
+	if math.IsNaN(from) || math.IsNaN(to) || to-from < minSection {
+		return nil, nil, 0, 0, fmt.Errorf("%s: the section must be at least %g s inside the take", c.Type, minSection)
+	}
+	return cl, t, from, to, nil
+}
+
+// part is a stretch of the timeline and the clip heard there.
+type part struct {
+	clip     project.Clip
+	from, to float64
+}
+
+// topParts walks from..to and returns which clip is on top where, among the
+// clips keep accepts (all, if nil); stretches with none are left out.
+func topParts(t *project.Track, from, to float64, keep func(project.Clip) bool) []part {
+	above := func(a, b project.Clip) bool { return a.Layer > b.Layer || a.Layer == b.Layer && a.ID > b.ID }
+	var out []part
+	for cur := from; cur < to-1e-9; {
+		var top *project.Clip
+		next := to
+		for i := range t.Clips {
+			o := t.Clips[i]
+			if keep != nil && !keep(o) {
+				continue
+			}
+			for _, e := range []float64{o.Start, o.Start + o.Length} {
+				if e > cur+1e-9 && e < next {
+					next = e
+				}
+			}
+			if o.Start <= cur+1e-9 && o.Start+o.Length > cur+1e-9 && (top == nil || above(o, *top)) {
+				top = &t.Clips[i]
+			}
+		}
+		if top != nil {
+			if n := len(out); n > 0 && out[n-1].clip.ID == top.ID && math.Abs(out[n-1].to-cur) < 1e-9 {
+				out[n-1].to = next
+			} else {
+				out = append(out, part{*top, cur, next})
+			}
+		}
+		cur = next
+	}
+	return out
+}
+
+// unchooseTake makes take stop being heard over from..to: its sections there
+// are cut away, and where the take itself is still on top, whatever is under it
+// (another take, or a section of one) is chosen there instead.
+func unchooseTake(p *project.Project, t *project.Track, take *project.Clip, from, to float64) error {
+	takeID := take.ID
+	var kept []project.Clip
+	for _, o := range t.Clips {
+		end := o.Start + o.Length
+		if o.Take != takeID || end <= from || o.Start >= to {
+			kept = append(kept, o)
+			continue
+		}
+		if o.Start < from {
+			l := o
+			l.Length = from - o.Start
+			kept = append(kept, l)
+		}
+		if end > to {
+			r := o
+			if o.Start < from {
+				r.ID = p.NewID()
+			}
+			r.Offset += to - o.Start
+			r.Start, r.Length = to, end-to
+			kept = append(kept, r)
+		}
+	}
+	t.Clips = kept
+	mine := func(o project.Clip) bool { return o.ID == takeID || o.Take == takeID }
+	var redo []part
+	for _, h := range topParts(t, from, to, nil) {
+		if !mine(h.clip) {
+			continue
+		}
+		under := topParts(t, h.from, h.to, func(o project.Clip) bool { return !mine(o) })
+		covered := 0.0
+		for _, u := range under {
+			covered += u.to - u.from
+		}
+		if covered < h.to-h.from-1e-6 {
+			return fmt.Errorf("nothing else was recorded at %.2f–%.2f s to play instead", h.from, h.to)
+		}
+		redo = append(redo, under...)
+	}
+	for _, u := range redo {
+		owner := u.clip.ID
+		if u.clip.Take != 0 {
+			owner = u.clip.Take
+		}
+		if cl, _ := p.Clip(owner); cl != nil && u.to-u.from >= 1e-6 {
+			chooseTake(p, t, cl, u.from, u.to, false)
+		}
+	}
+	return nil
+}
+
+// splitSection cuts what clip's take has heard at `at` in two: a section is
+// split; a stretch where the take itself is on top becomes two sections.
+func splitSection(p *project.Project, t *project.Track, clipID int64, at float64) error {
+	cl, _ := p.Clip(clipID)
+	takeID := cl.ID
+	if cl.Take != 0 {
+		takeID = cl.Take
+	}
+	take, _ := p.Clip(takeID)
+	if take == nil {
+		return fmt.Errorf("no take %d", takeID)
+	}
+	hs := topParts(t, at-1e-6, at+1e-6, nil)
+	if len(hs) != 1 || hs[0].clip.ID != takeID && hs[0].clip.Take != takeID {
+		return fmt.Errorf("splitSection: %s is not heard at %.2f s", take.Name, at)
+	}
+	h := hs[0].clip
+	end := h.Start + h.Length
+	if at-h.Start < minSection || end-at < minSection {
+		return fmt.Errorf("splitSection: too close to the section's edge")
+	}
+	if h.Take != 0 { // a section: cut it, the right part just above the left
+		for i := range t.Clips {
+			if t.Clips[i].ID == h.ID {
+				t.Clips[i].Length = at - h.Start
+			}
+		}
+		r := h
+		r.ID = p.NewID()
+		r.Offset += at - h.Start
+		r.Start, r.Length = at, end-at
+		t.Clips = append(t.Clips, r)
+		return nil
+	}
+	// The take itself: two sections of it over the stretch it is heard in, at
+	// its own layer (nothing above it covers that stretch).
+	var span part
+	for _, q := range topParts(t, take.Start, take.Start+take.Length, nil) {
+		if q.clip.ID == takeID && q.from <= at && at < q.to {
+			span = q
+		}
+	}
+	if at-span.from < minSection || span.to-at < minSection {
+		return fmt.Errorf("splitSection: too close to the section's edge")
+	}
+	for _, r := range [][2]float64{{span.from, at}, {at, span.to}} {
+		t.Clips = append(t.Clips, project.Clip{
+			ID: p.NewID(), Name: take.Name, Source: take.Source, Start: r[0], Offset: take.Offset + (r[0] - take.Start),
+			Length: r[1] - r[0], GainDB: take.GainDB, Take: takeID,
+		})
+		// A layer of its own (the take was on top there, so this changes nothing
+		// heard): layers stay unique but for a cut clip's pieces, which never
+		// overlap, so cutting a track (cutTrack) keeps the stacking.
+		t.Clips[len(t.Clips)-1].Layer = t.Clips[len(t.Clips)-1].ID
+	}
+	return nil
 }
 
 // heardThroughout reports whether take (itself or its sections) is the top clip

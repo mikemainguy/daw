@@ -92,6 +92,7 @@ func (c *client) receive(s *Session, msg any) {
 func applyPatch(p *project.Project, m *Patch) {
 	if m.Set != nil {
 		p.Name, p.TempoBPM, p.TimeSig, p.Master, p.NextID = m.Set.Name, m.Set.TempoBPM, m.Set.TimeSig, m.Set.Master, m.Set.NextID
+		p.Metronome, p.Monitoring, p.Loop = m.Set.Metronome, m.Set.Monitoring, m.Set.Loop
 		p.Audio = nil
 		if m.Set.Audio != nil {
 			a := *m.Set.Audio

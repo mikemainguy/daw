@@ -37,12 +37,13 @@ type Top struct {
 	Master     project.Master     `json:"master"`
 	Metronome  project.Metronome  `json:"metronome"`
 	Monitoring project.Monitoring `json:"monitoring"`
+	Loop       project.Span       `json:"loop"`
 	NextID     int64              `json:"nextId"`
 	Audio      *project.Audio     `json:"audio"` // null: no project override
 }
 
 func top(p *project.Project) Top {
-	return Top{p.Name, p.TempoBPM, p.TimeSig, p.Master, p.Metronome, p.Monitoring, p.NextID, p.Audio}
+	return Top{p.Name, p.TempoBPM, p.TimeSig, p.Master, p.Metronome, p.Monitoring, p.Loop, p.NextID, p.Audio}
 }
 
 // Empty reports whether the patch changes nothing in the project.
@@ -91,13 +92,13 @@ func Diff(a, b *project.Project) *Patch {
 // step, it rebuilds the engine from a (so engine and model agree again) and
 // returns the error; the caller then keeps a.
 func (s *Session) reconcile(a, b *project.Project) error {
-	if err := s.applyDiff(a, b); err != nil {
+	if err := s.applyDiff(expand(a), expand(b)); err != nil {
 		_ = s.buildEdit(a, s.info.Path)
-		s.syncLoop(a.Length())
+		s.syncLoop(a)
 		return err
 	}
-	if b.Length() != a.Length() {
-		s.syncLoop(b.Length())
+	if b.Length() != a.Length() || b.Loop != a.Loop {
+		s.syncLoop(b)
 	}
 	return nil
 }

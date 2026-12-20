@@ -13,6 +13,7 @@ import (
 	"maps"
 	"math"
 	"path"
+	"slices"
 	"strings"
 )
 
@@ -34,8 +35,11 @@ type Project struct {
 	Master        Master     `json:"master"`
 	Metronome     Metronome  `json:"metronome"`
 	Monitoring    Monitoring `json:"monitoring,omitzero"`
-	Tracks        []Track    `json:"tracks"` // display order
-	NextID        int64      `json:"nextId"`
+	// Loop is the stretch the transport loops over (iss-npb5s0v); none (zero):
+	// the whole project.
+	Loop   Span    `json:"loop,omitzero"`
+	Tracks []Track `json:"tracks"` // display order
+	NextID int64   `json:"nextId"`
 	// Audio overrides the user's default device settings for this project,
 	// field by field; nil (or an empty field) means "use my default".
 	Audio *Audio `json:"audio,omitempty"`
@@ -129,6 +133,26 @@ type Track struct {
 	// gain and pan. Recordings are taken before them (dry).
 	Effects []Effect `json:"effects,omitempty"`
 	Clips   []Clip   `json:"clips"` // any order; may overlap
+	// Loops repeat stretches of the track (iss-npb5s0v); they never overlap.
+	Loops []TrackLoop `json:"loops,omitempty"`
+}
+
+// Span is a stretch of the timeline, in seconds.
+type Span struct {
+	Start float64 `json:"start"`
+	End   float64 `json:"end"`
+}
+
+// TrackLoop repeats whatever plays on its track in Start..End, back to back,
+// from End until Until (a last repeat may be cut short). The repeats are
+// linked: they are not clips of their own but follow the stretch as it is
+// edited, and play over anything else there. The id shares the project's id
+// space.
+type TrackLoop struct {
+	ID    int64   `json:"id"`
+	Start float64 `json:"start"`
+	End   float64 `json:"end"`
+	Until float64 `json:"until"`
 }
 
 // Effect is one effect on a track. Type and parameter ids are the engine's
@@ -254,6 +278,7 @@ func (p *Project) Clone() *Project {
 	c.Tracks = make([]Track, len(p.Tracks))
 	for i, t := range p.Tracks {
 		t.Clips = append([]Clip{}, t.Clips...)
+		t.Loops = slices.Clone(t.Loops)
 		if t.Input != nil {
 			in := *t.Input
 			t.Input = &in
@@ -308,12 +333,32 @@ func (p *Project) Sources() []string {
 	return out
 }
 
-// Length is the end of the last clip, in seconds.
+// MinLoop is the shortest loop (seconds); MaxRepeats is how often a track loop
+// may repeat.
+const (
+	MinLoop    = 0.05
+	MaxRepeats = 1000
+)
+
+func cmpFloat(a, b float64) int {
+	switch {
+	case a < b:
+		return -1
+	case a > b:
+		return 1
+	}
+	return 0
+}
+
+// Length is the end of the last clip (or track loop), in seconds.
 func (p *Project) Length() float64 {
 	var end float64
 	for _, t := range p.Tracks {
 		for _, c := range t.Clips {
 			end = max(end, c.Start+c.Length)
+		}
+		for _, l := range t.Loops {
+			end = max(end, l.Until)
 		}
 	}
 	return end
@@ -354,6 +399,9 @@ func (p *Project) Validate() error {
 	}
 	if !inRange(p.Master.GainDB, MinGainDB, MaxTrackGainDB) {
 		bad("master gain %v dB out of range", p.Master.GainDB)
+	}
+	if l := p.Loop; l != (Span{}) && !(finite(l.Start) && finite(l.End) && l.Start >= 0 && l.End-l.Start >= MinLoop) {
+		bad("loop %v..%v is not a stretch of at least %v s", l.Start, l.End, MinLoop)
 	}
 	if m := p.Monitoring; m.LimitMs < 0 || m.LimitMs > 100 {
 		bad("low-latency limit %v ms out of range", m.LimitMs)
@@ -400,6 +448,21 @@ func (p *Project) Validate() error {
 				if !finite(v) {
 					bad("%s param %q is %v", ew, k, v)
 				}
+			}
+		}
+		loops := slices.Clone(t.Loops)
+		slices.SortFunc(loops, func(a, b TrackLoop) int { return cmpFloat(a.Start, b.Start) })
+		for i, l := range loops {
+			lw := fmt.Sprintf("loop %d", l.ID)
+			useID(l.ID, lw)
+			if !(finite(l.Start) && finite(l.End) && finite(l.Until) && l.Start >= 0 && l.End-l.Start >= MinLoop && l.Until >= l.End) {
+				bad("%s %v..%v until %v is not a stretch of at least %v s", lw, l.Start, l.End, l.Until, MinLoop)
+			}
+			if (l.Until-l.End)/(l.End-l.Start) > MaxRepeats {
+				bad("%s repeats more than %d times", lw, MaxRepeats)
+			}
+			if i > 0 && l.Start < loops[i-1].Until-1e-9 {
+				bad("%s overlaps loop %d", lw, loops[i-1].ID)
 			}
 		}
 		for _, c := range t.Clips {

@@ -40,7 +40,12 @@ export type Track = {
   /** processes the track in order, before gain/pan; takes are recorded dry */
   effects?: Effect[];
   clips: Clip[];
+  /** stretches that repeat (iss-npb5s0v), linked: start..end plays again from end until `until` */
+  loops?: TrackLoop[];
 };
+
+export type Span = { start: number; end: number };
+export type TrackLoop = { id: number; start: number; end: number; until: number };
 
 /** One effect on a track. id 0 in a command: a new effect (the server assigns one). */
 /** A plugin effect also carries its opaque saved state, which the client passes back unchanged. */
@@ -72,6 +77,8 @@ export type Project = {
   metronome?: Metronome;
   /** low-latency monitoring; absent: on, 10 ms */
   monitoring?: Monitoring;
+  /** the stretch the transport loops (iss-npb5s0v); absent or end 0: the whole project */
+  loop?: Span;
   tracks: Track[];
   nextId: number;
   /** device override for this project; absent: the user's default applies */
@@ -270,7 +277,24 @@ export type Command =
   /** opens a plugin effect's own window on the daw's Mac */
   | { type: "openEffectWindow"; effectId: number }
   /** take lanes and comping: this take is heard from..to (default all of it) where clips overlap (undoable) */
-  | { type: "chooseTake"; clipId: number; from?: number; to?: number }
+  | ({ type: "chooseTake"; clipId: number; from?: number; to?: number } & Gesture)
+  /** comp sections (iss-4h3ks5r): clipId is the take or one of its sections */
+  | { type: "deleteSection"; clipId: number; from: number; to: number }
+  | { type: "moveSection"; clipId: number; from: number; to: number; newFrom: number; newTo: number }
+  | { type: "splitSection"; clipId: number; at: number }
+  /** erase from..to of a take (iss-qwftyyv); clipId is the take (a piece of it) or one of its sections */
+  | ({ type: "eraseTake"; clipId: number; from: number; to: number } & Gesture)
+  /** track edits (iss-jtqjhdp): cut through every take and section on the track; a region is a stretch with no gap or cut */
+  | { type: "splitTrack"; trackId: number; at: number }
+  /** loops (iss-npb5s0v): the project loop (neither from nor to: the whole project) and track loops */
+  | { type: "setLoop"; from?: number; to?: number }
+  | { type: "addTrackLoop"; trackId: number; from: number; to: number; until?: number }
+  | ({ type: "setTrackLoop"; trackId: number; loopId: number; from?: number; to?: number; until?: number } & Gesture)
+  | { type: "removeTrackLoop"; trackId: number; loopId: number }
+  | { type: "deleteRange"; trackId: number; from: number; to: number }
+  | { type: "moveRegion"; trackId: number; from: number; to: number; by: number }
+  | { type: "trimRegion"; trackId: number; from: number; to: number; newFrom: number; newTo: number }
+  | { type: "pasteRange"; trackId: number; from: number; to: number; at: number; toTrackId?: number }
   /** the device's own input gain for the track's channels (not undoable, not saved) */
   | { type: "setInputGain"; trackId: number; inputGain: number }
   | ({
@@ -286,7 +310,7 @@ export type Command =
   // clips
   | { type: "addClip"; trackId: number; source: string; start?: number; offset?: number; length?: number; gainDb?: number; name?: string }
   | ({ type: "setClip"; clipId: number; trackId?: number; start?: number; offset?: number; length?: number; gainDb?: number; name?: string } & Gesture)
-  | { type: "removeClip"; clipId: number }
+  | ({ type: "removeClip"; clipId: number } & Gesture)
   // global
   | { type: "setTempo"; bpm?: number; num?: number; den?: number }
   | ({ type: "setMaster"; gainDb: number } & Gesture)
@@ -390,14 +414,28 @@ export type Peaks = {
 /** Waveform mipmap of a project source, at the closest level not coarser than samplesPerBin. */
 export async function fetchPeaks(source: string, samplesPerBin: number): Promise<Peaks> {
   const q = new URLSearchParams({ source, spp: String(Math.max(1, Math.floor(samplesPerBin))) });
-  return readPeaks(await fetch(`/api/peaks?${q}`), 0);
+  return cached(`${q}`, async () => readPeaks(await fetch(`/api/peaks?${q}`), 0));
+}
+
+// Sources never change once recorded, so their peaks are kept (a track loop
+// draws the same stretch many times, iss-npb5s0v). The oldest go first.
+const peakCache = new Map<string, Promise<Peaks>>();
+function cached(key: string, load: () => Promise<Peaks>): Promise<Peaks> {
+  let p = peakCache.get(key);
+  if (!p) {
+    p = load();
+    p.catch(() => peakCache.delete(key));
+    peakCache.set(key, p);
+    if (peakCache.size > 200) peakCache.delete(peakCache.keys().next().value!);
+  }
+  return p;
 }
 
 /** A stretch of a file in more detail than the whole-file levels (finer than
  *  256 frames a bin), for a zoomed-in timeline (iss-qy8c43m). */
 export async function fetchPeaksRange(source: string, startFrame: number, samplesPerBin: number, bins: number): Promise<Peaks> {
   const q = new URLSearchParams({ source, start: String(startFrame), spp: String(samplesPerBin), bins: String(bins) });
-  return readPeaks(await fetch(`/api/peaks?${q}`), startFrame);
+  return cached(`${q}`, async () => readPeaks(await fetch(`/api/peaks?${q}`), startFrame));
 }
 
 async function readPeaks(res: Response, startFrame: number): Promise<Peaks> {
