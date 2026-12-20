@@ -95,6 +95,10 @@ int engine_effect_types(engine_t*, char* out, int32_t out_len);
 int engine_list_plugins(engine_t*, char* out, int32_t out_len);
 int engine_scan_plugin(const char* format, const char* identifier, char* out, int32_t out_len);
 int engine_set_plugins(engine_t*, const char* json);
+/* For tests only: what turning a knob in the plugin's own window does (the
+ * plugin sets the parameter and tells the host). value is 0..1. */
+int engine_test_window_turn(engine_t*, int64_t effect_id, const char* param, float value);
+
 int engine_effect_states(engine_t*, char* out, int32_t out_len);
 
 /* The plugin's own window (iss-62bmy23), on this Mac's screen.

@@ -2050,7 +2050,39 @@ int engine_effect_window_values (engine_t* e, char* out, int32_t out_len)
     return onMessageThread (e, [&]() -> int
     {
         daw::fx::applyPending();   // what the host asked for comes before what the window says
-        return writeJSON (e, daw::plugins::windows().values(), out, out_len);
+        auto values = daw::plugins::windows().values();
+
+        if (auto* obj = values.getDynamicObject())
+            for (auto& prop : obj->getProperties())
+                daw::fx::rememberWindowValues (prop.name.toString().getLargeIntValue(), prop.value);
+
+        return writeJSON (e, values, out, out_len);
+    });
+}
+
+int engine_test_window_turn (engine_t* e, int64_t effect_id, const char* param, float value)
+{
+    if (param == nullptr)
+        return ENGINE_ERR_BAD_ARG;
+
+    return withEdit (e, [&] (te::Edit& ed) -> int
+    {
+        for (auto* t : te::getAudioTracks (ed))
+            for (auto* p : t->pluginList)
+                if (daw::fx::effectId (*p) == effect_id)
+                    if (auto* ext = dynamic_cast<te::ExternalPlugin*> (p))
+                        if (auto* pi = ext->getAudioPluginInstance())
+                        {
+                            auto& ps = pi->getParameters();
+                            for (int i = 0; i < ps.size(); ++i)
+                                if (daw::plugins::paramKey (*ps[i], i) == juce::String::fromUTF8 (param))
+                                {
+                                    ps[i]->setValueNotifyingHost (value);
+                                    return ENGINE_OK;
+                                }
+                        }
+
+        return ENGINE_ERR_BAD_ARG;
     });
 }
 

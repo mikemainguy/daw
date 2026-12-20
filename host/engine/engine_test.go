@@ -1624,3 +1624,65 @@ func TestMetronomeClick(t *testing.T) {
 		t.Fatalf("click off but the output peaked at %.3f", p)
 	}
 }
+
+// TestWindowKnobNotSnappedBack: while a knob is being turned in a plugin's own
+// window, the edit the session records from an earlier reading (or any other
+// change to the track) must not snap it back to that reading: the window and
+// the host used to take turns setting it ("arguing"). A change the host makes
+// itself (a knob in the browser) still reaches the plugin.
+func TestWindowKnobNotSnappedBack(t *testing.T) {
+	const lowpass = "AudioUnit:Effects/aufx,lpas,appl"
+	sp := scanInChild(t, "AudioUnit", lowpass)
+	cut := sp.Params[0]
+	must(t, eng.SetPlugins([]string{sp.Desc}))
+	typ := PluginPrefix + sp.Identifier
+	track := func(v float64, mute bool) TrackDesc {
+		return TrackDesc{ID: 1, Mute: mute, Effects: []EffectDesc{{ID: 7, Type: typ, Params: map[string]float64{cut.ID: v}}}}
+	}
+	must(t, eng.BuildEdit(EditDesc{TempoBPM: 120, TimeSigNum: 4, TimeSigDen: 4, MasterGainDB: testMasterDB,
+		Tracks: []TrackDesc{track(0.25, false)}}))
+	time.Sleep(1200 * time.Millisecond) // past the re-send after a build
+	must(t, eng.OpenEffectWindow(7))
+	value := func() float64 {
+		t.Helper()
+		for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+			v, err := eng.EffectWindowValues()
+			must(t, err)
+			if x, ok := v[7][cut.ID]; ok {
+				return x
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("no window")
+			}
+		}
+	}
+	defer func() { must(t, eng.SetTrack(TrackDesc{ID: 1})) }() // closes the window
+
+	must(t, eng.TestWindowTurn(7, cut.ID, 0.6))
+	if v := value(); math.Abs(v-0.6) > 0.01 { // the session's poll reads 0.6...
+		t.Fatalf("window reads %.3f after turning to 0.6", v)
+	}
+	must(t, eng.TestWindowTurn(7, cut.ID, 0.65)) // ...the user keeps turning...
+	must(t, eng.SetTrack(track(0.6, false)))     // ...and the edit for 0.6 arrives
+	if v := value(); math.Abs(v-0.65) > 0.01 {
+		t.Fatalf("the knob snapped back to %.3f; want 0.65", v)
+	}
+	must(t, eng.TestWindowTurn(7, cut.ID, 0.7))
+	must(t, eng.SetTrack(track(0.65, true))) // another change on the track (mute)
+	if v := value(); math.Abs(v-0.7) > 0.01 {
+		t.Fatalf("muting snapped the knob back to %.3f; want 0.7", v)
+	}
+	// Play re-sends every value for a second (some AUs reset on prepare); a knob
+	// turned in the window meanwhile is kept, not reverted.
+	must(t, eng.Play())
+	must(t, eng.TestWindowTurn(7, cut.ID, 0.8))
+	time.Sleep(400 * time.Millisecond)
+	if v := value(); math.Abs(v-0.8) > 0.01 {
+		t.Fatalf("after Play the knob went back to %.3f; want 0.8", v)
+	}
+	must(t, eng.Stop())
+	must(t, eng.SetTrack(track(0.3, true))) // the browser's knob
+	if v := value(); math.Abs(v-0.3) > 0.01 {
+		t.Fatalf("a host change did not reach the plugin: %.3f, want 0.3", v)
+	}
+}

@@ -248,7 +248,11 @@ using PluginValues = std::vector<std::pair<juce::String, float>>;
 // Tracktion keeps its own copy of each parameter (and pushes it to the plugin
 // when playback is wired up), so values go through Tracktion's parameter: its
 // id is the JUCE parameter's paramID if it has one, else its index.
-inline void setInstanceValues (te::ExternalPlugin& ext, juce::AudioPluginInstance& pi, const PluginValues& values,
+// force (a re-send after something may have re-prepared the plugin): repair a
+// parameter the plugin reset without telling anyone, but keep one the plugin
+// itself reported changing since the host last set it (a knob turned in its
+// window: Tracktion's copy follows those); that value is adopted into values.
+inline void setInstanceValues (te::ExternalPlugin& ext, juce::AudioPluginInstance& pi, PluginValues& values,
                                bool force = false)
 {
     auto& ps = pi.getParameters();
@@ -265,10 +269,12 @@ inline void setInstanceValues (te::ExternalPlugin& ext, juce::AudioPluginInstanc
 
             if (auto ap = ext.getAutomatableParameterByID (teId))
             {
-                if (std::abs (ap->getCurrentValue() - v) > 1.0e-6f)
-                    ap->setParameter (v, juce::sendNotificationSync);
+                if (force && std::abs (ap->getCurrentValue() - v) > 1.0e-6f)
+                    v = ap->getCurrentValue();   // the plugin changed it itself: keep that
                 else if (force)
                     ps[i]->setValue (v);   // the plugin may have reset under an unchanged cache
+                else if (std::abs (ap->getCurrentValue() - v) > 1.0e-6f)
+                    ap->setParameter (v, juce::sendNotificationSync);
             }
             else if (std::abs (ps[i]->getValue() - v) > 1.0e-6f)
                 ps[i]->setValueNotifyingHost (v);   // not automatable in Tracktion
@@ -331,36 +337,78 @@ inline void applyPending()
 
         const bool force = juce::Time::getMillisecondCounter() < forceUntil();
 
-        if (pi != nullptr && (pi != it->appliedTo || force))
+        if (pi != nullptr && pi != it->appliedTo)
         {
-            setInstanceValues (*ext, *pi, it->values, force);
+            setInstanceValues (*ext, *pi, it->values);   // a new instance: all of the host's values
             it->appliedTo = pi;
         }
+        else if (pi != nullptr && force)
+            setInstanceValues (*ext, *pi, it->values, true);
 
         ++it;
     }
 }
 
-// Sets a hosted plugin's parameters (only those that differ: no needless
-// notifications) now if it has an instance, and on any instance it gets later.
+// Sets a hosted plugin's parameters now if it has an instance, and on any
+// instance it gets later. Only values the host changed are sent: a parameter
+// the user is turning in the plugin's own window is left alone (comparing with
+// the plugin's live value instead would snap that knob back to the host's last
+// reading whenever anything on the track changed, so the window and the host
+// took turns). A new instance gets every value.
 inline void setPluginValues (te::Plugin& plugin, const Wanted& w)
 {
     auto* ext = dynamic_cast<te::ExternalPlugin*> (&plugin);
     auto* pi = ext != nullptr ? ext->getAudioPluginInstance() : nullptr;
     auto& list = pending();
     auto it = std::find_if (list.begin(), list.end(), [&] (auto& p) { return p.plugin.get() == &plugin; });
+    const bool fresh = it == list.end();
 
-    if (it == list.end())
+    if (fresh)
     {
         list.push_back ({ &plugin, {} });
         it = std::prev (list.end());
     }
 
+    PluginValues changed;
+
+    for (auto& kv : w.pluginValues)
+    {
+        auto old = std::find_if (it->values.begin(), it->values.end(), [&] (auto& o) { return o.first == kv.first; });
+        if (old == it->values.end() || std::abs (old->second - kv.second) > 1.0e-6f)
+            changed.push_back (kv);
+    }
+
+    const bool newInstance = fresh || pi != it->appliedTo;
     it->values = w.pluginValues;
     it->appliedTo = pi;
 
     if (pi != nullptr)
-        setInstanceValues (*ext, *pi, w.pluginValues);
+    {
+        auto send = newInstance ? w.pluginValues : changed;
+        setInstanceValues (*ext, *pi, send);
+    }
+}
+
+// The values a plugin's own window shows: they become the host's own, so the
+// edit the session records from them sends nothing back to the plugin.
+inline void rememberWindowValues (int64_t effect, const juce::var& values)
+{
+    auto* obj = values.getDynamicObject();
+    if (obj == nullptr)
+        return;
+
+    for (auto& p : pending())
+        if (effectId (*p.plugin) == effect)
+            for (auto& prop : obj->getProperties())
+            {
+                const auto key = prop.name.toString();
+                const auto v = (float) (double) prop.value;
+                auto old = std::find_if (p.values.begin(), p.values.end(), [&] (auto& o) { return o.first == key; });
+                if (old != p.values.end())
+                    old->second = v;
+                else
+                    p.values.emplace_back (key, v);
+            }
 }
 
 // Whether an existing plugin is the effect w describes.
@@ -472,9 +520,14 @@ inline bool apply (te::AudioTrack& t, const std::vector<Wanted>& wanted)
             t.pluginList.insertPlugin (plugin, index, nullptr);
             reshaped = true;
         }
-        else if (auto from = t.pluginList.state.indexOf (plugin->state); from != index)
+        else if (t.pluginList.indexOf (plugin.get()) != index)
         {
-            t.pluginList.state.moveChild (from, index, nullptr);
+            // Positions among the plugins: the list's state has other children
+            // too, so comparing state indices saw a move on every update (a
+            // playback restart and a forced re-send of every plugin value each
+            // time, which fought a knob being turned in a plugin's window).
+            auto& st = t.pluginList.state;
+            st.moveChild (st.indexOf (plugin->state), st.indexOf (t.pluginList[index]->state), nullptr);
             reshaped = true;
         }
 

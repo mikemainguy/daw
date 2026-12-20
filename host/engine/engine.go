@@ -343,6 +343,14 @@ func (e *Engine) DetectTempo(path string, offset, length float64, beatsPerBar in
 	return t, nil
 }
 
+// TestWindowTurn is for tests only: what turning a knob in an effect's own
+// window does.
+func (e *Engine) TestWindowTurn(effectID int64, param string, value float64) error {
+	cp := C.CString(param)
+	defer C.free(unsafe.Pointer(cp))
+	return e.err(C.engine_test_window_turn(e.h, C.int64_t(effectID), cp, C.float(value)))
+}
+
 // AddTrack inserts a track at index among audio tracks (<0 or past the end appends).
 func (e *Engine) AddTrack(t TrackDesc, index int) error {
 	ct := ctrack(t)
