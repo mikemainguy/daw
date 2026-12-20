@@ -78,7 +78,15 @@ footer {
 .title .muted, .tempo { color: var(--muted); font-weight: 400; }
 
 /* interim multitrack view */
-.tracks { display: grid; grid-template-columns: 260px 1fr; height: 100%; overflow-y: auto; }
+.tracks { display: flex; flex-direction: column; height: 100%; }
+/* zoom (iss-qy8c43m): a time strip, then heads | lanes; the lanes scroll sideways */
+.tl-top { display: grid; grid-template-columns: 260px 1fr; grid-template-rows: 20px; height: 20px; overflow: hidden; flex: none; border-bottom: 1px solid var(--border); }
+.tl-corner { border-right: 1px solid var(--border); font-size: 10px; color: var(--muted); display: flex; align-items: center; justify-content: flex-end; padding: 0 8px; cursor: default; }
+.strip { width: 100%; height: 20px; display: block; cursor: zoom-in; }
+.tl-body { display: grid; grid-template-columns: 260px 1fr; flex: 1; min-height: 0; overflow-y: auto; align-items: start; }
+.lanewrap { position: relative; min-width: 0; }
+.lanes { overflow-x: auto; overflow-y: hidden; }
+.lanes-inner { position: relative; cursor: text; }
 .heads { border-right: 1px solid var(--border); }
 .head, .lane { height: 84px; border-bottom: 1px solid var(--border); box-sizing: border-box; }
 .head { padding: 6px 8px; display: flex; flex-direction: column; gap: 6px; }
@@ -89,9 +97,10 @@ footer {
 .ms.on.solo { background: #9ece6a; color: #111; }
 .head .x { width: 20px; height: 20px; padding: 0; margin-left: auto; }
 .tmeter { flex: 1; height: 8px; background: #11131a; border-radius: 2px; min-width: 40px; }
-.lanes { position: relative; cursor: text; }
 .lane { position: relative; }
 .clip { position: absolute; top: 4px; bottom: 4px; height: calc(100% - 8px); border-radius: 4px; }
+.clip canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.cliplabel { position: sticky; left: 4px; display: inline-block; font-size: 11px; padding: 1px 0 0 4px; white-space: nowrap; pointer-events: none; }
 .playhead { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 
 /* dialogs */

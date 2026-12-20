@@ -381,6 +381,8 @@ export type Peaks = {
   numBins: number;
   numChannels: number;
   sampleRate: number;
+  /** the file frame bin 0 starts at (0 for whole-file levels) */
+  startFrame: number;
   /** [(bin * numChannels + ch) * 2 + {0: min, 1: max}] */
   data: Float32Array;
 };
@@ -388,7 +390,17 @@ export type Peaks = {
 /** Waveform mipmap of a project source, at the closest level not coarser than samplesPerBin. */
 export async function fetchPeaks(source: string, samplesPerBin: number): Promise<Peaks> {
   const q = new URLSearchParams({ source, spp: String(Math.max(1, Math.floor(samplesPerBin))) });
-  const res = await fetch(`/api/peaks?${q}`);
+  return readPeaks(await fetch(`/api/peaks?${q}`), 0);
+}
+
+/** A stretch of a file in more detail than the whole-file levels (finer than
+ *  256 frames a bin), for a zoomed-in timeline (iss-qy8c43m). */
+export async function fetchPeaksRange(source: string, startFrame: number, samplesPerBin: number, bins: number): Promise<Peaks> {
+  const q = new URLSearchParams({ source, start: String(startFrame), spp: String(samplesPerBin), bins: String(bins) });
+  return readPeaks(await fetch(`/api/peaks?${q}`), startFrame);
+}
+
+async function readPeaks(res: Response, startFrame: number): Promise<Peaks> {
   if (!res.ok) throw new Error(`peaks: ${res.status} ${await res.text()}`);
   const buf = await res.arrayBuffer();
   const v = new DataView(buf);
@@ -399,6 +411,7 @@ export async function fetchPeaks(source: string, samplesPerBin: number): Promise
     numBins,
     numChannels,
     sampleRate: v.getFloat32(12, true),
+    startFrame,
     data: new Float32Array(buf, 16, numBins * numChannels * 2),
   };
 }

@@ -545,11 +545,16 @@ func (f *Engine) ReadMeters(m *engine.Meters) error {
 
 // Peaks returns a flat 2-channel waveform of the file's length.
 func (f *Engine) Peaks(path string, spp, maxBins int) ([]float32, int, error) {
+	return f.PeaksFrom(path, 0, spp, maxBins)
+}
+
+// PeaksFrom is Peaks from startFrame on.
+func (f *Engine) PeaksFrom(path string, startFrame int64, spp, maxBins int) ([]float32, int, error) {
 	info, err := f.AudioFileInfo(path)
 	if err != nil {
 		return nil, 0, err
 	}
-	n := min(maxBins, int(info.LengthSec*info.SampleRate)/spp+1)
+	n := min(maxBins, max(0, int(info.LengthSec*info.SampleRate)-int(startFrame))/spp+1)
 	out := make([]float32, n*4)
 	for i := range out {
 		out[i] = float32(1 - 2*(i%2))

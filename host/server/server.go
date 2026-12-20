@@ -253,8 +253,20 @@ func (s *Server) handlePeaks(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	spp, _ := strconv.Atoi(r.URL.Query().Get("spp"))
-	b, err := s.peaks.Encode(path, max(spp, peaks.BaseSamplesPerBin))
+	q := r.URL.Query()
+	spp, _ := strconv.Atoi(q.Get("spp"))
+	var b []byte
+	if q.Has("start") { // a stretch in detail (iss-qy8c43m): ?start=<frame>&spp=<1..256>&bins=<n>
+		start, err1 := strconv.ParseInt(q.Get("start"), 10, 64)
+		bins, err2 := strconv.Atoi(q.Get("bins"))
+		if err1 != nil || err2 != nil {
+			http.Error(w, "start and bins must be numbers", http.StatusBadRequest)
+			return
+		}
+		b, err = s.peaks.EncodeRange(path, start, spp, bins)
+	} else {
+		b, err = s.peaks.Encode(path, max(spp, peaks.BaseSamplesPerBin))
+	}
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return

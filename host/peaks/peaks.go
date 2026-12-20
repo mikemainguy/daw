@@ -29,7 +29,12 @@ type mipmap struct {
 type Reader interface {
 	AudioFileInfo(path string) (engine.AudioInfo, error)
 	Peaks(path string, samplesPerBin, maxBins int) ([]float32, int, error)
+	PeaksFrom(path string, startFrame int64, samplesPerBin, maxBins int) ([]float32, int, error)
 }
+
+// MaxRangeBins bounds one EncodeRange: a zoomed-in view asks for about its
+// width in device pixels, plus margins.
+const MaxRangeBins = 1 << 16
 
 // Service caches mipmaps by absolute path. Bundle audio files never change
 // content under the same name (import numbers clashes), so the path is the key.
@@ -116,17 +121,39 @@ func (s *Service) Encode(path string, wantSPP int) ([]byte, error) {
 	for k+1 < len(mm.levels) && BaseSamplesPerBin<<(k+1) <= wantSPP {
 		k++
 	}
-	lvl := mm.levels[k]
-	numBins := len(lvl) / (2 * mm.numChannels)
+	return encode(mm.levels[k], BaseSamplesPerBin<<k, mm.numChannels, mm.sampleRate), nil
+}
 
+// EncodeRange is finer than the mipmap's base level, for a stretch of the file:
+// bins of spp frames from startFrame (iss-qy8c43m: a zoomed-in timeline). Read
+// from the file each time; the browser caches the replies. Same layout as Encode.
+func (s *Service) EncodeRange(path string, startFrame int64, spp, bins int) ([]byte, error) {
+	if startFrame < 0 || spp < 1 || spp > BaseSamplesPerBin || bins < 1 || bins > MaxRangeBins {
+		return nil, fmt.Errorf("peaks range: start %d, %d samples per bin, %d bins", startFrame, spp, bins)
+	}
+	mm, err := s.get(path) // the sample rate, and the file is known to be audio
+	if err != nil {
+		return nil, err
+	}
+	data, nch, err := s.eng.PeaksFrom(path, startFrame, spp, bins)
+	if err != nil {
+		return nil, err
+	}
+	if nch <= 0 {
+		nch = mm.numChannels
+	}
+	return encode(data, spp, nch, mm.sampleRate), nil
+}
+
+func encode(lvl []float32, spp, nch int, sampleRate float64) []byte {
 	b := make([]byte, 16+4*len(lvl))
 	le := binary.LittleEndian
-	le.PutUint32(b[0:], uint32(BaseSamplesPerBin<<k))
-	le.PutUint32(b[4:], uint32(numBins))
-	le.PutUint16(b[8:], uint16(mm.numChannels))
-	le.PutUint32(b[12:], math.Float32bits(float32(mm.sampleRate)))
+	le.PutUint32(b[0:], uint32(spp))
+	le.PutUint32(b[4:], uint32(len(lvl)/(2*nch)))
+	le.PutUint16(b[8:], uint16(nch))
+	le.PutUint32(b[12:], math.Float32bits(float32(sampleRate)))
 	for i, v := range lvl {
 		le.PutUint32(b[16+4*i:], math.Float32bits(v))
 	}
-	return b, nil
+	return b
 }

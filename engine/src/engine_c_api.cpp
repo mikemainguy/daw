@@ -2616,7 +2616,13 @@ int engine_detect_tempo (engine_t* e, const char* path, double offset_sec, doubl
 int engine_get_peaks (engine_t* e, const char* path, int32_t samples_per_bin,
                       float* out, int32_t max_bins, int32_t* out_num_channels)
 {
-    if (e == nullptr || path == nullptr || out == nullptr || max_bins <= 0 || samples_per_bin <= 0)
+    return engine_get_peaks_from (e, path, 0, samples_per_bin, out, max_bins, out_num_channels);
+}
+
+int engine_get_peaks_from (engine_t* e, const char* path, int64_t start_frame, int32_t samples_per_bin,
+                           float* out, int32_t max_bins, int32_t* out_num_channels)
+{
+    if (e == nullptr || path == nullptr || out == nullptr || max_bins <= 0 || samples_per_bin <= 0 || start_frame < 0)
         return ENGINE_ERR_BAD_ARG;
 
     const juce::File file (juce::String::fromUTF8 (path));
@@ -2633,7 +2639,7 @@ int engine_get_peaks (engine_t* e, const char* path, int32_t samples_per_bin,
         }
 
         const int numCh = (int) juce::jmin<unsigned int> (reader->numChannels, 2);
-        const auto total = reader->lengthInSamples;
+        const auto total = juce::jmax<juce::int64> (0, reader->lengthInSamples - start_frame);
         const int numBins = (int) juce::jmin<juce::int64> (max_bins, (total + samples_per_bin - 1) / samples_per_bin);
         constexpr int chunkBins = 64;
 
@@ -2646,7 +2652,7 @@ int engine_get_peaks (engine_t* e, const char* path, int32_t samples_per_bin,
             const int len = (int) juce::jmin<juce::int64> ((juce::int64) bins * samples_per_bin, total - start);
 
             buf.clear();
-            reader->read (&buf, 0, len, start, true, numCh > 1);
+            reader->read (&buf, 0, len, start_frame + start, true, numCh > 1);
 
             for (int b = 0; b < bins; ++b)
             {

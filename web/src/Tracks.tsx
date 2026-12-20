@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   fetchPeaks,
+  fetchPeaksRange,
   type Clip,
   type Input,
   type Peaks,
@@ -9,10 +10,20 @@ import {
 } from "./protocol";
 import { session } from "./session";
 import { EffectsPanel, useEffectTypes } from "./Effects";
+import {
+  FIT,
+  barStep,
+  effectivePps,
+  loadZoom,
+  saveZoom,
+  zoomOrFit,
+  type ZoomView,
+} from "./zoom";
 
 // Interim multitrack view: one row per track (header with mute/solo and a live
-// meter, lane with clip waveforms on a shared timeline), playhead, click to seek.
-// The full arrangement view (drag, trim, snap, zoom) is issue iss-c6dqb8x.
+// meter, lane with clip waveforms on a shared timeline), playhead, click to
+// seek, zoom (iss-qy8c43m). The full arrangement view (drag, trim, snap) is
+// issue iss-c6dqb8x.
 
 const WAVE = "#7aa2f7";
 const CLIP_BG = "#26304d";
@@ -31,8 +42,9 @@ export const projectLength = (p: Project) =>
   );
 
 export function Tracks({ project }: { project: Project }) {
-  const lanesRef = useRef<HTMLDivElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null); // the lanes' horizontal scroller
   const headRef = useRef<HTMLCanvasElement>(null);
+  const stripRef = useRef<HTMLCanvasElement>(null);
   const meterRefs = useRef(new Map<number, HTMLCanvasElement>());
   const inputMeterRefs = useRef(new Map<number, HTMLCanvasElement>());
   const span = Math.max(10, projectLength(project) * 1.05);
@@ -47,49 +59,276 @@ export function Tracks({ project }: { project: Project }) {
   const fxTypes = useEffectTypes();
   const fxOpen = project.tracks.find((t) => t.id === fxTrack);
 
-  // One rAF loop paints the playhead, every track meter and every input meter.
+  // Zoom (iss-qy8c43m): pixels per second and the scroll position; everything
+  // on the timeline is placed at sec * pps.
+  const path = session.info?.path;
+  const [view, setView] = useState<ZoomView>(() => loadZoom(path));
+  const [width, setWidth] = useState(0);
+  const [scrollLeft, setScrollLeft] = useState(0);
+  const pps = width > 0 ? effectivePps(view, width, span) : 0;
+  const innerW = pps > 0 ? Math.max(width, Math.ceil(span * pps)) : 0;
+  const live = useRef({ pps, width, span, view });
+  live.current = { pps, width, span, view };
+  // Scroll to apply after the next render (in seconds at the left edge).
+  const pendingStart = useRef<number | null>(view.startSec);
+  // The scroll position this code last set: any other is the user's.
+  const expectScroll = useRef(0);
+  const userScrolled = useRef(false); // pauses following until the next play
+  const stripSel = useRef<[number, number] | null>(null);
+
+  useEffect(() => {
+    const v = loadZoom(path);
+    setView(v);
+    pendingStart.current = v.startSec;
+  }, [path]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => setWidth(el.clientWidth));
+    ro.observe(el);
+    setWidth(el.clientWidth);
+    return () => ro.disconnect();
+  }, [project.tracks.length > 0]);
+
+  const setScroll = (px: number) => {
+    const el = scrollRef.current;
+    if (!el) return;
+    el.scrollLeft = Math.max(0, px);
+    expectScroll.current = el.scrollLeft;
+    setScrollLeft(el.scrollLeft);
+  };
+
+  useLayoutEffect(() => {
+    if (pendingStart.current === null || pps <= 0) return;
+    setScroll(view.pps === null ? 0 : pendingStart.current * pps);
+    pendingStart.current = null;
+  });
+
+  // Remember the view in this browser, a moment after it settles.
+  useEffect(() => {
+    if (pps <= 0) return;
+    const t = setTimeout(
+      () => saveZoom(path, { pps: view.pps, startSec: scrollLeft / pps }),
+      300,
+    );
+    return () => clearTimeout(t);
+  }, [path, view.pps, scrollLeft, pps]);
+
+  /** Zooms to `want` pixels a second, keeping anchorSec at anchorX (pixels from
+   *  the lanes' left edge). */
+  const zoomTo = (want: number, anchorSec: number, anchorX: number) => {
+    const { width, span } = live.current;
+    if (width <= 0) return;
+    const next = zoomOrFit(want, width, span);
+    const eff = effectivePps({ pps: next, startSec: 0 }, width, span);
+    pendingStart.current = Math.max(0, anchorSec - anchorX / eff);
+    setView({ pps: next, startSec: pendingStart.current });
+  };
+  const zoomBy = (factor: number, anchorSec: number, anchorX: number) =>
+    zoomTo(live.current.pps * factor, anchorSec, anchorX);
+  const zoomRange = (from: number, to: number) => {
+    const { width } = live.current;
+    if (to - from <= 0 || width <= 0) return;
+    zoomTo(width / (to - from), from, 0);
+  };
+  const fit = () => {
+    pendingStart.current = 0;
+    setView(FIT);
+  };
+  const secAt = (clientX: number) => {
+    const el = scrollRef.current!;
+    const r = el.getBoundingClientRect();
+    return Math.max(0, (clientX - r.left + el.scrollLeft) / live.current.pps);
+  };
+
+  // Pinch / ⌘+wheel zoom around the pointer (dec-vvkbkdt). Plain wheel and
+  // two-finger swipes scroll as usual. Not passive: it must stop page zoom.
+  useEffect(() => {
+    const targets: (HTMLElement | null)[] = [
+      scrollRef.current,
+      stripRef.current,
+    ];
+    const wheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      const el = scrollRef.current;
+      if (!el || live.current.pps <= 0) return;
+      // Pinches arrive as small ctrl+wheel steps; a mouse notch is ~100.
+      const d = Math.max(-40, Math.min(40, e.deltaY));
+      const k = e.ctrlKey && !e.metaKey ? 0.01 : 0.005;
+      zoomBy(
+        Math.exp(-d * k),
+        secAt(e.clientX),
+        e.clientX - el.getBoundingClientRect().left,
+      );
+    };
+    for (const t of targets)
+      t?.addEventListener("wheel", wheel, { passive: false });
+    return () => {
+      for (const t of targets) t?.removeEventListener("wheel", wheel);
+    };
+  }, [project.tracks.length > 0]);
+
+  // = and − zoom around the playhead (centring it if it is off screen); Z fits.
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const t = e.target;
+      if (
+        t instanceof HTMLTextAreaElement ||
+        t instanceof HTMLSelectElement ||
+        (t instanceof HTMLInputElement &&
+          t.type !== "range" &&
+          t.type !== "checkbox")
+      )
+        return;
+      const zoomIn = e.code === "Equal" || e.code === "NumpadAdd";
+      const zoomOut = e.code === "Minus" || e.code === "NumpadSubtract";
+      if (e.code === "KeyZ") {
+        e.preventDefault();
+        fit();
+        return;
+      }
+      if (!zoomIn && !zoomOut) return;
+      e.preventDefault();
+      const el = scrollRef.current;
+      const { pps, width } = live.current;
+      if (!el || pps <= 0) return;
+      const at = session.frame?.positionSec ?? 0;
+      let x = at * pps - el.scrollLeft;
+      if (x < 0 || x > width) x = width / 2;
+      zoomBy(zoomIn ? 1.5 : 1 / 1.5, at, x);
+    };
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  }, []);
+
+  // One rAF loop paints the playhead and bar lines, the time strip, every track
+  // meter and every input meter, and pages the view along during playback.
   useEffect(() => {
     let raf = 0;
     const shown = new Map<string, number>();
     const clippedAt = new Map<number, number>(); // input meters: when they last hit 0 dBFS
     let last = performance.now();
+    let wasPlaying = false;
+    const sizeTo = (c: HTMLCanvasElement, dpr: number) => {
+      const w = Math.round(c.clientWidth * dpr),
+        h = Math.round(c.clientHeight * dpr);
+      if (c.width !== w || c.height !== h) {
+        c.width = w;
+        c.height = h;
+      }
+      return [w, h];
+    };
     const draw = (now: number) => {
       raf = requestAnimationFrame(draw);
       const dt = (now - last) / 1000;
       last = now;
       const f = session.frame;
       const dpr = window.devicePixelRatio || 1;
+      const { pps, width, view } = live.current;
+      const el = scrollRef.current;
+
+      // Page along: when the playhead leaves the view during playback, jump a
+      // page (unless the user scrolled since play started).
+      const playing = !!f?.playing;
+      if (playing && !wasPlaying) userScrolled.current = false;
+      wasPlaying = playing;
+      if (
+        el &&
+        f?.hasEdit &&
+        playing &&
+        view.pps !== null &&
+        !userScrolled.current
+      ) {
+        const x = f.positionSec * pps - el.scrollLeft;
+        if (x > width - 2 || x < 0)
+          setScroll(f.positionSec * pps - width * 0.02);
+      }
+      const sl = el?.scrollLeft ?? 0;
+      const p = session.project;
+      const beat = p ? 60 / p.tempoBpm : 0;
+      const from = sl / pps,
+        to = (sl + width) / pps;
 
       const head = headRef.current;
-      if (head) {
-        const w = Math.round(head.clientWidth * dpr),
-          h = Math.round(head.clientHeight * dpr);
-        if (head.width !== w || head.height !== h) {
-          head.width = w;
-          head.height = h;
-        }
+      if (head && pps > 0) {
+        const [w, h] = sizeTo(head, dpr);
         const g = head.getContext("2d")!;
         g.clearRect(0, 0, w, h);
         // Bar lines (and beats when there is room), so the music can be seen
         // against the tempo and the click.
-        const p = session.project;
         if (p) {
-          const beat = 60 / p.tempoBpm;
-          const beatPx = (beat / span) * w;
+          const beatPx = beat * pps * dpr;
           const per = p.timeSig.num;
-          for (let k = 0; k * beat <= span; k++) {
+          for (
+            let k = Math.max(0, Math.floor(from / beat));
+            k * beat <= to;
+            k++
+          ) {
             const isBar = k % per === 0;
             if (!isBar && beatPx < 12 * dpr) continue;
             g.fillStyle = isBar
               ? "rgba(192, 202, 245, 0.16)"
               : "rgba(192, 202, 245, 0.06)";
-            g.fillRect(Math.round(((k * beat) / span) * w), 0, 1, h);
+            g.fillRect(Math.round((k * beat * pps - sl) * dpr), 0, 1, h);
           }
         }
         if (f?.hasEdit) {
-          const x = Math.round((f.positionSec / span) * w);
+          const x = Math.round((f.positionSec * pps - sl) * dpr);
           g.fillStyle = PLAYHEAD;
           g.fillRect(x, 0, Math.max(1, Math.round(dpr)), h);
+        }
+      }
+
+      // The time strip: bar numbers, the playhead, and a range being dragged.
+      const strip = stripRef.current;
+      if (strip && pps > 0) {
+        const [w, h] = sizeTo(strip, dpr);
+        const g = strip.getContext("2d")!;
+        g.clearRect(0, 0, w, h);
+        const sel = stripSel.current;
+        if (sel) {
+          g.fillStyle = "rgba(122, 162, 247, 0.3)";
+          g.fillRect(
+            (sel[0] * pps - sl) * dpr,
+            0,
+            (sel[1] - sel[0]) * pps * dpr,
+            h,
+          );
+        }
+        if (p) {
+          const per = p.timeSig.num;
+          const barSec = beat * per;
+          const step = barStep(barSec * pps);
+          g.font = `${10 * dpr}px system-ui, sans-serif`;
+          g.textBaseline = "middle";
+          for (
+            let b = Math.max(0, Math.floor(from / barSec));
+            b * barSec <= to;
+            b++
+          ) {
+            const x = Math.round((b * barSec * pps - sl) * dpr);
+            const numbered = b % step === 0;
+            g.fillStyle = numbered
+              ? "rgba(192, 202, 245, 0.5)"
+              : "rgba(192, 202, 245, 0.2)";
+            g.fillRect(x, numbered ? h * 0.4 : h * 0.7, 1, h);
+            if (numbered) {
+              g.fillStyle = "rgba(192, 202, 245, 0.75)";
+              g.fillText(String(b + 1), x + 3 * dpr, h * 0.45);
+            }
+          }
+        }
+        if (f?.hasEdit) {
+          const x = (f.positionSec * pps - sl) * dpr;
+          g.fillStyle = PLAYHEAD;
+          g.beginPath();
+          g.moveTo(x - 5 * dpr, 0);
+          g.lineTo(x + 5 * dpr, 0);
+          g.lineTo(x, 7 * dpr);
+          g.fill();
         }
       }
 
@@ -102,12 +341,7 @@ export function Tracks({ project }: { project: Project }) {
         for (const tm of meters)
           peaks.set(tm.trackId, Math.max(-100, ...tm.peakDb));
         for (const [id, c] of refs) {
-          const w = Math.round(c.clientWidth * dpr),
-            h = Math.round(c.clientHeight * dpr);
-          if (c.width !== w || c.height !== h) {
-            c.width = w;
-            c.height = h;
-          }
+          const [w, h] = sizeTo(c, dpr);
           // Instant attack, 24 dB/s release.
           const target = peaks.get(id) ?? -100;
           const key = kind + id;
@@ -136,12 +370,47 @@ export function Tracks({ project }: { project: Project }) {
     };
     raf = requestAnimationFrame(draw);
     return () => cancelAnimationFrame(raf);
-  }, [span]);
+  }, []);
 
   const seek = (e: React.MouseEvent) => {
-    const r = lanesRef.current!.getBoundingClientRect();
-    const frac = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
-    session.send({ type: "seek", sec: frac * span });
+    if (e.button !== 0) return;
+    session.send({ type: "seek", sec: Math.min(span, secAt(e.clientX)) });
+  };
+
+  // The strip: drag across it to zoom to that range, click to seek.
+  const stripDown = (e: React.MouseEvent) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const x0 = e.clientX;
+    const s0 = secAt(x0);
+    const move = (ev: MouseEvent) => {
+      if (Math.abs(ev.clientX - x0) >= 4) {
+        const s1 = secAt(ev.clientX);
+        stripSel.current = [Math.min(s0, s1), Math.max(s0, s1)];
+      }
+    };
+    const up = (ev: MouseEvent) => {
+      window.removeEventListener("mousemove", move);
+      window.removeEventListener("mouseup", up);
+      const sel = stripSel.current;
+      stripSel.current = null;
+      if (Math.abs(ev.clientX - x0) < 4 || !sel) {
+        session.send({ type: "seek", sec: Math.min(span, s0) });
+        return;
+      }
+      zoomRange(sel[0], sel[1]);
+    };
+    window.addEventListener("mousemove", move);
+    window.addEventListener("mouseup", up);
+  };
+
+  const onScroll = () => {
+    const el = scrollRef.current!;
+    if (Math.abs(el.scrollLeft - expectScroll.current) >= 1) {
+      userScrolled.current = true;
+      expectScroll.current = el.scrollLeft;
+    }
+    setScrollLeft(el.scrollLeft);
   };
 
   if (project.tracks.length === 0) {
@@ -150,143 +419,178 @@ export function Tracks({ project }: { project: Project }) {
     );
   }
 
+  // What clips draw: the visible stretch with a margin each side, moved in
+  // half-window steps so scrolling rarely redraws.
+  const chunk = Math.max(1, width / 2);
+  const q = Math.floor(scrollLeft / chunk);
+  const win: [number, number] =
+    pps > 0
+      ? [Math.max(0, ((q - 1) * chunk) / pps), ((q + 3) * chunk + width) / pps]
+      : [0, 0];
+
   return (
     <div className="tracks">
-      <div className="heads">
-        {project.tracks.map((t) => (
-          <div key={t.id}>
-            <div className="head">
-              <div className="row">
-                <div className="name" title={t.name}>
-                  {t.name}
+      <div className="tl-top">
+        <div
+          className="tl-corner"
+          title="Zoom: pinch or ⌘+scroll on the timeline, = and − (around the playhead), Z to fit; drag across the strip to zoom to a range"
+        >
+          {view.pps === null ? "Fit" : `${zoomLabel(pps, width)}`}
+        </div>
+        <canvas
+          className="strip"
+          ref={stripRef}
+          onMouseDown={stripDown}
+          title="Click to move the playhead; drag across to zoom to that range"
+        />
+      </div>
+      <div className="tl-body">
+        <div className="heads">
+          {project.tracks.map((t) => (
+            <div key={t.id}>
+              <div className="head">
+                <div className="row">
+                  <div className="name" title={t.name}>
+                    {t.name}
+                  </div>
+                  <InputPicker track={t} />
                 </div>
-                <InputPicker track={t} />
-              </div>
-              <InputLevel
-                track={t}
-                meterRef={(el) => {
-                  if (el) inputMeterRefs.current.set(t.id, el);
-                  else inputMeterRefs.current.delete(t.id);
-                }}
-              />
-              <div className="row">
-                <button
-                  className={`ms ${t.mute ? "on mute" : ""}`}
-                  onClick={() =>
-                    session.send({
-                      type: "setTrack",
-                      trackId: t.id,
-                      mute: !t.mute,
-                    })
-                  }
-                >
-                  M
-                </button>
-                <button
-                  className={`ms ${t.solo ? "on solo" : ""}`}
-                  onClick={() =>
-                    session.send({
-                      type: "setTrack",
-                      trackId: t.id,
-                      solo: !t.solo,
-                    })
-                  }
-                >
-                  S
-                </button>
-                <ArmButton track={t} />
-                {hasTakes(t.clips) && (
-                  <button
-                    className={`takesbtn ${takesOpen.has(t.id) ? "open" : ""}`}
-                    title="Show every take on this track and choose which one plays"
-                    onClick={() => toggleTakes(t.id)}
-                  >
-                    Takes {t.clips.filter((c) => !c.take).length}
-                  </button>
-                )}
-                <button
-                  className={`fxbtn ${t.effects?.length ? "has" : ""} ${fxTrack === t.id ? "open" : ""}`}
-                  title={
-                    t.effects?.length
-                      ? t.effects
-                          .map(
-                            (e) =>
-                              fxTypes.find((x) => x.type === e.type)?.name ??
-                              "Missing plugin",
-                          )
-                          .join(" → ")
-                      : "Effects"
-                  }
-                  onClick={() => setFxTrack(fxTrack === t.id ? null : t.id)}
-                >
-                  FX{t.effects?.length ? ` ${t.effects.length}` : ""}
-                </button>
-                <canvas
-                  className="tmeter"
-                  ref={(el) => {
-                    if (el) meterRefs.current.set(t.id, el);
-                    else meterRefs.current.delete(t.id);
+                <InputLevel
+                  track={t}
+                  meterRef={(el) => {
+                    if (el) inputMeterRefs.current.set(t.id, el);
+                    else inputMeterRefs.current.delete(t.id);
                   }}
                 />
-                <button
-                  className="x"
-                  title="Remove track"
-                  onClick={() =>
-                    session.send({ type: "removeTrack", trackId: t.id })
-                  }
-                >
-                  ×
-                </button>
-              </div>
-            </div>
-            {takesOpen.has(t.id) &&
-              hasTakes(t.clips) &&
-              takes(t.clips).map(({ clip, heard }) => (
-                <div key={clip.id} className={`takehead ${heard}`}>
-                  <span className="takename" title={clip.name}>
-                    {clip.name}
-                    <span className="when">
-                      {clip.start.toFixed(1)}–
-                      {(clip.start + clip.length).toFixed(1)} s
-                    </span>
-                  </span>
-                  <span className="takestate">{HEARD[heard]}</span>
+                <div className="row">
+                  <button
+                    className={`ms ${t.mute ? "on mute" : ""}`}
+                    onClick={() =>
+                      session.send({
+                        type: "setTrack",
+                        trackId: t.id,
+                        mute: !t.mute,
+                      })
+                    }
+                  >
+                    M
+                  </button>
+                  <button
+                    className={`ms ${t.solo ? "on solo" : ""}`}
+                    onClick={() =>
+                      session.send({
+                        type: "setTrack",
+                        trackId: t.id,
+                        solo: !t.solo,
+                      })
+                    }
+                  >
+                    S
+                  </button>
+                  <ArmButton track={t} />
+                  {hasTakes(t.clips) && (
+                    <button
+                      className={`takesbtn ${takesOpen.has(t.id) ? "open" : ""}`}
+                      title="Show every take on this track and choose which one plays"
+                      onClick={() => toggleTakes(t.id)}
+                    >
+                      Takes {t.clips.filter((c) => !c.take).length}
+                    </button>
+                  )}
+                  <button
+                    className={`fxbtn ${t.effects?.length ? "has" : ""} ${fxTrack === t.id ? "open" : ""}`}
+                    title={
+                      t.effects?.length
+                        ? t.effects
+                            .map(
+                              (e) =>
+                                fxTypes.find((x) => x.type === e.type)?.name ??
+                                "Missing plugin",
+                            )
+                            .join(" → ")
+                        : "Effects"
+                    }
+                    onClick={() => setFxTrack(fxTrack === t.id ? null : t.id)}
+                  >
+                    FX{t.effects?.length ? ` ${t.effects.length}` : ""}
+                  </button>
+                  <canvas
+                    className="tmeter"
+                    ref={(el) => {
+                      if (el) meterRefs.current.set(t.id, el);
+                      else meterRefs.current.delete(t.id);
+                    }}
+                  />
                   <button
                     className="x"
-                    title="Delete this take (Undo brings it back)"
+                    title="Remove track"
                     onClick={() =>
-                      session.send({ type: "removeClip", clipId: clip.id })
+                      session.send({ type: "removeTrack", trackId: t.id })
                     }
                   >
                     ×
                   </button>
                 </div>
-              ))}
-          </div>
-        ))}
-      </div>
-      <div className="lanes" ref={lanesRef} onMouseDown={seek}>
-        {project.tracks.map((t) => (
-          <div key={t.id}>
-            <div className="lane">
-              {stacked(t.clips).map((c) => (
-                <ClipView key={c.id} clip={c} span={span} />
-              ))}
+              </div>
+              {takesOpen.has(t.id) &&
+                hasTakes(t.clips) &&
+                takes(t.clips).map(({ clip, heard }) => (
+                  <div key={clip.id} className={`takehead ${heard}`}>
+                    <span className="takename" title={clip.name}>
+                      {clip.name}
+                      <span className="when">
+                        {clip.start.toFixed(1)}–
+                        {(clip.start + clip.length).toFixed(1)} s
+                      </span>
+                    </span>
+                    <span className="takestate">{HEARD[heard]}</span>
+                    <button
+                      className="x"
+                      title="Delete this take (Undo brings it back)"
+                      onClick={() =>
+                        session.send({ type: "removeClip", clipId: clip.id })
+                      }
+                    >
+                      ×
+                    </button>
+                  </div>
+                ))}
             </div>
-            {takesOpen.has(t.id) &&
-              hasTakes(t.clips) &&
-              takes(t.clips).map(({ clip, heard, spans }) => (
-                <TakeLane
-                  key={clip.id}
-                  clip={clip}
-                  heard={heard}
-                  spans={spans}
-                  span={span}
-                />
-              ))}
+          ))}
+        </div>
+        <div className="lanewrap">
+          <div className="lanes" ref={scrollRef} onScroll={onScroll}>
+            <div
+              className="lanes-inner"
+              style={{ width: innerW }}
+              onMouseDown={seek}
+            >
+              {pps > 0 &&
+                project.tracks.map((t) => (
+                  <div key={t.id}>
+                    <div className="lane">
+                      {stacked(t.clips).map((c) => (
+                        <ClipView key={c.id} clip={c} pps={pps} win={win} />
+                      ))}
+                    </div>
+                    {takesOpen.has(t.id) &&
+                      hasTakes(t.clips) &&
+                      takes(t.clips).map(({ clip, heard, spans }) => (
+                        <TakeLane
+                          key={clip.id}
+                          clip={clip}
+                          heard={heard}
+                          spans={spans}
+                          pps={pps}
+                          win={win}
+                        />
+                      ))}
+                  </div>
+                ))}
+            </div>
           </div>
-        ))}
-        <canvas className="playhead" ref={headRef} />
+          <canvas className="playhead" ref={headRef} />
+        </div>
       </div>
       {fxOpen && (
         <EffectsPanel track={fxOpen} onClose={() => setFxTrack(null)} />
@@ -294,6 +598,16 @@ export function Tracks({ project }: { project: Project }) {
     </div>
   );
 }
+
+/** How much of the timeline the window shows, e.g. "12 s" or "350 ms". */
+const zoomLabel = (pps: number, width: number) => {
+  const sec = width / pps;
+  return sec >= 10
+    ? `${Math.round(sec)} s`
+    : sec >= 1
+      ? `${sec.toFixed(1)} s`
+      : `${Math.round(sec * 1000)} ms`;
+};
 
 /** Clips bottom to top, so the one that is heard is drawn over the others. */
 // Take lanes (iss-33x376w): where clips overlap only the top one is heard, but
@@ -373,15 +687,17 @@ function TakeLane({
   clip,
   heard,
   spans,
-  span,
+  pps,
+  win,
 }: {
   clip: Clip;
   heard: Heard;
   spans: [number, number][];
-  span: number;
+  pps: number;
+  win: [number, number];
 }) {
   const [sel, setSel] = useState<[number, number] | null>(null);
-  const pct = (sec: number) => `${(sec / span) * 100}%`;
+  const px = (sec: number) => sec * pps;
   const down = (e: React.MouseEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
     e.stopPropagation();
@@ -390,7 +706,7 @@ function TakeLane({
     const at = (x: number) =>
       Math.min(
         clip.start + clip.length,
-        Math.max(clip.start, ((x - r.left) / r.width) * span),
+        Math.max(clip.start, (x - r.left) / pps),
       );
     const x0 = e.clientX;
     const s0 = at(x0);
@@ -423,18 +739,18 @@ function TakeLane({
       title={`Drag across ${clip.name} to play that section of it; click to play all of it (the other takes stay underneath)`}
       onMouseDown={down}
     >
-      <ClipView clip={clip} span={span} />
+      <ClipView clip={clip} pps={pps} win={win} />
       {spans.map(([s, e]) => (
         <div
           key={s}
           className="heardspan"
-          style={{ left: pct(s), width: pct(e - s) }}
+          style={{ left: px(s), width: px(e - s) }}
         />
       ))}
       {sel && (
         <div
           className="compsel"
-          style={{ left: pct(sel[0]), width: pct(sel[1] - sel[0]) }}
+          style={{ left: px(sel[0]), width: px(sel[1] - sel[0]) }}
         />
       )}
     </div>
@@ -595,13 +911,32 @@ function ArmButton({ track }: { track: Track }) {
   );
 }
 
-function ClipView({ clip, span }: { clip: Clip; span: number }) {
+/** A clip on the timeline. Only the part within `win` (the visible stretch
+ *  and a margin) is drawn, so a zoomed-in clip never needs a canvas wider than
+ *  a few windows. Its waveform comes from the whole-file levels, or, zoomed in
+ *  past their finest (256 frames a bin), from a detailed read of just that
+ *  stretch (iss-qy8c43m). */
+function ClipView({
+  clip,
+  pps,
+  win,
+}: {
+  clip: Clip;
+  pps: number;
+  win: [number, number];
+}) {
   const ref = useRef<HTMLCanvasElement>(null);
-  const [peaks, setPeaks] = useState<Peaks | null>(null);
+  const [coarse, setCoarse] = useState<Peaks | null>(null);
+  const [fine, setFine] = useState<Peaks | null>(null);
   const [px, setPx] = useState({ w: 0, h: 0 });
+  const end = clip.start + clip.length;
+  const vis0 = Math.max(clip.start, win[0]);
+  const vis1 = Math.min(end, win[1]);
+  const shown = vis1 > vis0;
 
   useEffect(() => {
-    const el = ref.current!;
+    const el = ref.current;
+    if (!el) return;
     const ro = new ResizeObserver(([e]) => {
       const dpr = window.devicePixelRatio || 1;
       setPx({
@@ -611,21 +946,47 @@ function ClipView({ clip, span }: { clip: Clip; span: number }) {
     });
     ro.observe(el);
     return () => ro.disconnect();
-  }, []);
+  }, [shown]);
 
-  // One bin per device pixel (sample rate assumed 48k until the first response says otherwise).
-  const sr = peaks?.sampleRate ?? 48000;
-  const wantSpp = px.w > 0 ? (clip.length * sr) / px.w : 0;
+  // Frames per device pixel (sample rate assumed 48k until a reply says otherwise).
+  const dpr = window.devicePixelRatio || 1;
+  const sr = coarse?.sampleRate ?? 48000;
+  const fpp = sr / (pps * dpr);
+  const level = Math.round(Math.log2(Math.max(256, fpp)));
   useEffect(() => {
-    if (wantSpp <= 0) return;
     let cancelled = false;
-    fetchPeaks(clip.source, wantSpp)
-      .then((p) => !cancelled && setPeaks(p))
+    fetchPeaks(clip.source, 2 ** level)
+      .then((p) => !cancelled && setCoarse(p))
       .catch(console.error);
     return () => {
       cancelled = true;
     };
-  }, [clip.source, Math.round(Math.log2(Math.max(1, wantSpp)))]); // refetch only when the mip level changes
+  }, [clip.source, level]); // refetch only when the level changes
+
+  // Finer than the whole-file levels: this stretch, in bins of a power of two.
+  const fineSpp =
+    fpp < 256 ? 2 ** Math.max(0, Math.floor(Math.log2(Math.max(1, fpp)))) : 0;
+  const grid = fineSpp * 1024;
+  const f0 = fineSpp
+    ? Math.max(
+        0,
+        Math.floor(((vis0 - clip.start + clip.offset) * sr) / grid) * grid,
+      )
+    : 0;
+  const f1 = (vis1 - clip.start + clip.offset) * sr;
+  const fineBins = fineSpp
+    ? Math.min(65536, Math.ceil((f1 - f0) / fineSpp) + 1)
+    : 0;
+  useEffect(() => {
+    if (!fineSpp || !shown) return;
+    let cancelled = false;
+    fetchPeaksRange(clip.source, f0, fineSpp, fineBins)
+      .then((p) => !cancelled && setFine(p))
+      .catch(console.error);
+    return () => {
+      cancelled = true;
+    };
+  }, [clip.source, fineSpp, f0, fineBins, shown]);
 
   useEffect(() => {
     const c = ref.current;
@@ -633,23 +994,43 @@ function ClipView({ clip, span }: { clip: Clip; span: number }) {
     c.width = px.w;
     c.height = px.h;
     const g = c.getContext("2d")!;
-    const dpr = window.devicePixelRatio || 1;
     g.fillStyle = CLIP_BG;
     g.fillRect(0, 0, px.w, px.h);
     g.strokeStyle = CLIP_EDGE;
     g.lineWidth = Math.max(1, dpr);
-    g.strokeRect(0.5, 0.5, px.w - 1, px.h - 1);
-    g.fillStyle = CLIP_LABEL;
-    g.font = `${11 * dpr}px system-ui, sans-serif`;
-    g.fillText(clip.name, 4 * dpr, 12 * dpr, Math.max(0, px.w - 8 * dpr));
+    g.beginPath();
+    g.moveTo(0, 0.5);
+    g.lineTo(px.w, 0.5);
+    g.moveTo(0, px.h - 0.5);
+    g.lineTo(px.w, px.h - 0.5);
+    if (vis0 <= clip.start) {
+      g.moveTo(0.5, 0);
+      g.lineTo(0.5, px.h);
+    }
+    if (vis1 >= end) {
+      g.moveTo(px.w - 0.5, 0);
+      g.lineTo(px.w - 0.5, px.h);
+    }
+    g.stroke();
+    // The detailed stretch if it is for this zoom and covers what is drawn.
+    const useFine =
+      fine &&
+      fineSpp &&
+      fine.samplesPerBin === fineSpp &&
+      fine.startFrame === f0 &&
+      fine.numBins > 0;
+    const peaks = useFine ? fine : coarse;
     if (!peaks) return;
     const nch = peaks.numChannels;
     const laneH = px.h / nch;
-    const framesPerPx = (clip.length * peaks.sampleRate) / px.w;
-    const off = clip.offset * peaks.sampleRate;
+    const framesPerPx = peaks.sampleRate / (pps * dpr);
+    const off =
+      (vis0 - clip.start + clip.offset) * peaks.sampleRate - peaks.startFrame;
     g.fillStyle = WAVE;
     for (let ch = 0; ch < nch; ch++) {
       const mid = laneH * ch + laneH / 2;
+      let prevTop = NaN,
+        prevBottom = NaN;
       for (let x = 0; x < px.w; x++) {
         const b0 = Math.floor((off + x * framesPerPx) / peaks.samplesPerBin);
         const b1 = Math.max(
@@ -658,28 +1039,39 @@ function ClipView({ clip, span }: { clip: Clip; span: number }) {
         );
         let lo = 1,
           hi = -1;
-        for (let b = b0; b < b1 && b < peaks.numBins; b++) {
+        for (let b = Math.max(0, b0); b < b1 && b < peaks.numBins; b++) {
           const i = (b * nch + ch) * 2;
           lo = Math.min(lo, peaks.data[i]);
           hi = Math.max(hi, peaks.data[i + 1]);
         }
-        if (hi < lo) continue;
-        const y0 = mid - hi * (laneH / 2) * 0.9;
-        const y1 = mid - lo * (laneH / 2) * 0.9;
+        if (hi < lo) {
+          prevTop = prevBottom = NaN;
+          continue;
+        }
+        let y0 = mid - hi * (laneH / 2) * 0.9;
+        let y1 = mid - lo * (laneH / 2) * 0.9;
+        // Zoomed in to single samples, join each to the last so the wave is
+        // a line, not dots.
+        if (y0 > prevBottom) y0 = prevBottom;
+        if (y1 < prevTop) y1 = prevTop;
         g.fillRect(x, y0, 1, Math.max(1, y1 - y0));
+        prevTop = y0;
+        prevBottom = y1;
       }
     }
-  }, [peaks, px, clip.offset, clip.length, clip.name]);
+  }, [coarse, fine, px, clip.offset, clip.start, vis0, vis1, pps]);
 
+  if (!shown) return null;
   return (
-    <canvas
-      ref={ref}
+    <div
       className="clip"
       title={clip.name}
-      style={{
-        left: `${(clip.start / span) * 100}%`,
-        width: `${(clip.length / span) * 100}%`,
-      }}
-    />
+      style={{ left: vis0 * pps, width: (vis1 - vis0) * pps }}
+    >
+      <canvas ref={ref} />
+      <span className="cliplabel" style={{ color: CLIP_LABEL }}>
+        {clip.name}
+      </span>
+    </div>
   );
 }

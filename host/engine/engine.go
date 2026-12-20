@@ -848,11 +848,16 @@ func (e *Engine) ReadMeters(m *Meters) error {
 
 // Peaks returns interleaved min/max pairs: [(bin*ch + c)*2 + {0,1}].
 func (e *Engine) Peaks(path string, samplesPerBin, maxBins int) (data []float32, numChannels int, err error) {
+	return e.PeaksFrom(path, 0, samplesPerBin, maxBins)
+}
+
+// PeaksFrom is Peaks from startFrame on: a stretch of a file in detail.
+func (e *Engine) PeaksFrom(path string, startFrame int64, samplesPerBin, maxBins int) (data []float32, numChannels int, err error) {
 	cpath := C.CString(path)
 	defer C.free(unsafe.Pointer(cpath))
 	buf := make([]float32, maxBins*2*2) // up to 2 channels
 	var nch C.int32_t
-	rc := C.engine_get_peaks(e.h, cpath, C.int32_t(samplesPerBin),
+	rc := C.engine_get_peaks_from(e.h, cpath, C.int64_t(startFrame), C.int32_t(samplesPerBin),
 		(*C.float)(unsafe.Pointer(&buf[0])), C.int32_t(maxBins), &nch)
 	if rc < 0 {
 		return nil, 0, e.err(rc)

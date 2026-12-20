@@ -332,6 +332,11 @@ int engine_audio_file_info(engine_t*, const char* path, engine_audio_info_t* out
 int engine_get_peaks(engine_t*, const char* path, int32_t samples_per_bin,
                      float* out, int32_t max_bins, int32_t* out_num_channels);
 
+/* The same from start_frame on: the detail of a stretch of a long file when the
+ * timeline is zoomed in (iss-qy8c43m), without reading the rest. */
+int engine_get_peaks_from(engine_t*, const char* path, int64_t start_frame, int32_t samples_per_bin,
+                          float* out, int32_t max_bins, int32_t* out_num_channels);
+
 /* Tempo detection (iss-4xcbrp1; any non-audio thread, may take a second or two):
  * one steady tempo for [offset_sec, offset_sec+length_sec) of a file, at
  * beats_per_bar beats a bar. Times are seconds in the file. hint_bpm > 0 looks

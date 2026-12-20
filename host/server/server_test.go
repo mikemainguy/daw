@@ -304,6 +304,14 @@ func TestEditSequenceOverWebSocket(t *testing.T) {
 	if res := h.get("/api/peaks?source=audio/drums.wav&spp=512"); res.StatusCode != 200 {
 		t.Fatalf("peaks: %d", res.StatusCode)
 	}
+	if res := h.get("/api/peaks?source=audio/drums.wav&start=48000&spp=4&bins=1000"); res.StatusCode != 200 {
+		t.Fatalf("peaks range: %d", res.StatusCode)
+	}
+	for _, q := range []string{"start=-1&spp=4&bins=10", "start=0&spp=0&bins=10", "start=0&spp=512&bins=10", "start=0&spp=4&bins=0", "start=x&spp=4&bins=10"} {
+		if res := h.get("/api/peaks?source=audio/drums.wav&" + q); res.StatusCode == 200 {
+			t.Fatalf("peaks range %q: 200", q)
+		}
+	}
 	for _, bad := range []string{"../../etc/passwd", "audio/../../x", "audio/missing.wav"} {
 		if res := h.get("/api/peaks?source=" + bad); res.StatusCode == 200 {
 			t.Fatalf("peaks for %q: 200", bad)

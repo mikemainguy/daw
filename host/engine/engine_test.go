@@ -1686,3 +1686,29 @@ func TestWindowKnobNotSnappedBack(t *testing.T) {
 		t.Fatalf("a host change did not reach the plugin: %.3f, want 0.3", v)
 	}
 }
+
+// TestPeaksFrom (iss-qy8c43m): a stretch read from a frame on matches the same
+// bins of a read from the start, and stops at the end of the file.
+func TestPeaksFrom(t *testing.T) {
+	path := writeTone(t, "peaks.wav", 1, 220, 0.5) // 48000 frames
+	all, nch, err := eng.Peaks(path, 16, 4000)
+	must(t, err)
+	part, nch2, err := eng.PeaksFrom(path, 16*1000, 16, 500)
+	must(t, err)
+	if nch2 != nch || len(part) != 500*nch*2 {
+		t.Fatalf("%d channels, %d values", nch2, len(part))
+	}
+	for i := range part {
+		if part[i] != all[1000*nch*2+i] {
+			t.Fatalf("value %d: %v from the stretch, %v from the start", i, part[i], all[1000*nch*2+i])
+		}
+	}
+	tail, _, err := eng.PeaksFrom(path, 48000-16*10, 16, 500)
+	must(t, err)
+	if len(tail) != 10*nch*2 {
+		t.Fatalf("the last 10 bins came back as %d values", len(tail))
+	}
+	if _, _, err := eng.PeaksFrom(path, -1, 16, 10); err == nil {
+		t.Fatal("took a negative start")
+	}
+}
