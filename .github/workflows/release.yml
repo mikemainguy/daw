@@ -1,0 +1,97 @@
+# Builds a universal (Apple Silicon + Intel) daw and publishes it.
+#   Push a tag v*  -> a GitHub Release with the zip attached.
+#   Run by hand    -> the zip as a workflow artifact (to try a build untagged).
+# The binary is not signed with a Developer ID: macOS quarantines it when
+# downloaded (see the release notes below for the one-line fix).
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0 # git describe names the version
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: host/go.mod
+          cache-dependency-path: host/go.sum
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      # Rosetta runs the Intel build's tests on this Apple Silicon runner.
+      - name: Rosetta
+        run: softwareupdate --install-rosetta --agree-to-license || true
+
+      # JUCE + Tracktion take most of the build. The objects are kept only for
+      # exactly the same engine sources and submodule; restored, they are made
+      # newer than the fresh checkout so make reuses them.
+      - name: Engine cache key
+        id: engine
+        run: echo "sub=$(git submodule status | cut -c2-41 | tr '\n' '-')" >> "$GITHUB_OUTPUT"
+      - name: Engine cache
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: engine/build
+          key: engine-v1-${{ steps.engine.outputs.sub }}-${{ hashFiles('engine/Makefile', 'engine/src/**', 'engine/include/**') }}
+      - name: Reuse cached engine
+        if: steps.cache.outputs.cache-hit == 'true'
+        run: find engine/build -type f -exec touch {} +
+
+      - name: Build (universal)
+        run: make universal
+
+      - name: Test (Apple Silicon)
+        run: make test
+      - name: Test (Intel, under Rosetta)
+        run: make test-x86_64
+
+      - name: Package
+        id: pkg
+        run: |
+          v="${GITHUB_REF_NAME}"
+          [ "${GITHUB_REF_TYPE}" = tag ] || v="$(git describe --tags --always)"
+          make release VERSION="$v"
+          file bin/universal/daw
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Upload artifact (manual runs)
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: daw-${{ steps.pkg.outputs.version }}-macos-universal
+          path: dist/*
+
+      - name: Publish release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > notes.md <<'NOTES'
+          ## Install
+
+          One download for Apple Silicon and Intel Macs (macOS 13 or later).
+
+          1. Download `daw-…-macos-universal.zip` below and unzip it.
+          2. It isn't signed with an Apple Developer ID yet, so clear the download quarantine once:
+             `xattr -d com.apple.quarantine ./daw`
+          3. Run `./daw`, then open the address it prints in a browser.
+
+          NOTES
+          gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --notes-file notes.md --generate-notes

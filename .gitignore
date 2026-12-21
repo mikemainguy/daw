@@ -1,5 +1,6 @@
 # build outputs
 /bin/
+/dist/
 /engine/build/
 /engine/build.log
 /host/server/dist/*
